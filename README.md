@@ -62,9 +62,11 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 - **「仅本机可见」可以在连接之前就设好**：开关作用在**当前选中的那一路**上，端口**没打开也能设**（先把策略定好，打开后对远程即不可见）；只有**已经打开**的那一路才要求是该端口的**本机控制端**（避免本机监视端改在跑端口的暴露状态）。每路的私有状态各自独立、落盘保存，互不影响
 - **发送相关控件如实反映角色**：串口未连接、或当前这一路是**监视端**时，「选择文件并发送…」连同**分块 (KB) / 块间延时**两个参数**一起置灰**（悬停说明原因：需要先「申请控制」或「强制接管」），不再是"点下去才弹提示"；取得控制权后一起恢复。**XMODEM 那一组同样按角色置灰**（模式下拉 / 「一直等」/ 「XMODEM 发送…」/ 「取消发送」），而且**监视端根本不会出现发送进度框**——传输进度只推给该端口的**控制端**页面（别人传完、失败或取消，都不会在监视端留下一个「发送失败」的框）。发送途中若丢了控制权或断开，结束后按钮保持灰着（不会无条件恢复）。服务端的 403 校验仍是最终防线
 - 发送文件的 HTTP 接口：`POST /send-file?clientId=<控制端 id>`，请求体即原始字节，单块上限 1MB（前端默认 16KB/块）；非控制端返回 403，串口未打开返回 500
-- **XMODEM 的 HTTP 接口**：`POST /xmodem-send?clientId=&port=&mode=auto|crc|checksum|1k[&timeoutMs=&handshakeMs=&retries=&pad=&label=]`，请求体即整份文件（≤16MB）；返回 `{ok,sentBytes,retries,blockSize,crc,elapsedMs,error?}`（失败 502）。
+- **XMODEM 的 HTTP 接口**：`POST /xmodem-send?clientId=&port=&mode=auto|crc|checksum|1k[&timeoutMs=&handshakeMs=&retries=&pad=&gapMs=&label=]`，请求体即整份文件（≤16MB）；返回 `{ok,sentBytes,retries,blockSize,crc,elapsedMs,error?}`（失败 502）。
   `POST /xmodem-cancel {port,clientId}` 中断进行中的传输；进度通过该端口的 SSE 以 `event: xfer` 推送。
   要点：**同一端口同时只允许一个 XMODEM 传输**，传输期间 `/send`、`/send-file` 一律 409；对端串口**不能开回显**（回显的字节会被当成协议应答）；`auto` 模式由对端的握手字符决定校验方式（`'C'`=CRC16，`NAK`=8 位校验和），`1k` 若连续 3 次被 NAK 会自动退回 128 字节块
+  - **等 ACK 时会忽略对端的 `'C'` ping**：接收端在等下一块时会周期性重发 `'C'`（XMODEM 的"我还在等"）。**只有握手阶段 `'C'` 才算应答**；等块 ACK / EOT ACK 时只认 `ACK/NAK/CAN`。否则会把 ping 误判成"没收到 ACK"→ 重传同一块 → 对端收到重复块号 → CAN（症状：`sentBytes` 恰好一个块、`retries` ≥ 1、几百毫秒内 CAN，**且与块间间隔无关**）
+  - **`gapMs`（帧间间隔，毫秒，默认 `0`；每帧都算，含第 1 帧）**：每写一帧（块或 EOT）之前先等这么久 —— 给"对帧到达时机敏感"的设备用（如回完 ACK 有一小段收不了数的窗口）。对端在等数据期间一直发握手字符，所以第 1 帧前等一下不会错过握手窗口
   - **「一直等」**：`handshakeMs=0` = 不等超时，一直等对端发出握手字符；`retries=0` = 单块无限重传；两者同时为 `0` 就是**传到成功或被取消为止**（页面「XMODEM 发送」下的复选框「一直等（直到对端回应，或我点取消）」默认勾选，勾上即发这两个 `0`）。`timeoutMs`（单块等 ACK）仍按规定值走，不会跟着变成无限
   - **取消是立刻的**：`POST /xmodem-cancel` 一到达就唤醒正在等应答的那一块（实测 6 ms 内结束，而不是枯等到本块 3s 超时）；页面点「取消发送」同理——按钮立刻变「正在取消…」、进度框立刻收起，不用等协议超时
 - **发送前固件体检（只读识别，不改发送内容）**：选中文件后侧栏立刻给出格式与体检结论，颜色分三档（绿=正常 / 黄=有告警 / 红=有校验或格式错误）：
@@ -95,7 +97,7 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 | serial_read | 增量读取**指定串口**缓冲区的新数据 |
 | serial_send | 向指定串口发送命令并等待响应，支持 timeout / line / marker / regex / length 五种结束策略 |
 | serial_write | 向指定串口发送原始数据（不追加行尾、不等响应），用于逐字符交互输入 |
-| serial_xmodem_send | 用 **XMODEM** 协议把本地文件发给设备（发送方向，适合只吃 XMODEM 的 bootloader）。`mode`：`auto`（按对端握手字符自动选 CRC16 / 8 位校验和）/ `crc` / `checksum` / `1k`；可调 `timeoutMs` / `handshakeMs` / `maxRetries` / `padByte`（`handshakeMs=0` = 一直等对端握手，`maxRetries=0` = 单块无限重传）。逐块等 ACK、超时或 NAK 自动重传（1K 被拒自动退回 128B）。返回成功与否、字节数、重传次数与吞吐；同一端口同时只允许一个传输 |
+| serial_xmodem_send | 用 **XMODEM** 协议把本地文件发给设备（发送方向，适合只吃 XMODEM 的 bootloader）。`mode`：`auto`（按对端握手字符自动选 CRC16 / 8 位校验和）/ `crc` / `checksum` / `1k`；可调 `timeoutMs` / `handshakeMs` / `maxRetries` / `padByte` / `gapMs`（`handshakeMs=0` = 一直等对端握手，`maxRetries=0` = 单块无限重传，`gapMs` = ACK 后到下一帧的帧间间隔，默认 0，见「XMODEM 的 HTTP 接口」）。逐块等 ACK、超时或 NAK 自动重传（1K 被拒自动退回 128B）。返回成功与否、字节数、重传次数与吞吐；同一端口同时只允许一个传输 |
 | serial_send_file | 把一个**文件**按原始字节推给**指定串口**（不追加行尾、不等响应；二进制安全）。用于把固件/HEX/SREC 等整份镜像灌给板子（如 UART 加载器）。可选 `chunkSize` / `chunkDelayMs` / `progressEvery`，返回字节数、耗时与吞吐 |
 | serial_status | 查询状态：指定 `port` 看详情；省略则返回所有已打开串口的摘要 |
 | serial_clear_buffer | 清空**指定串口**的环形缓冲区 |
@@ -137,6 +139,7 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 | SERIAL_BUFFER_SIZE | 1048576 | **每路**环形缓冲区最大容量（字节） |
 | SERIAL_RESPONSE_STABLE_MS | 2000 | `serial_send` 在 `timeout` 模式下判定响应稳定结束的静默窗口（毫秒）；调大可适配慢速设备 |
 | SERIAL_CONTROL_GRACE_MS | 10000 | **控制权宽限期**（毫秒）：控制端连接断开后先保留其控制权，同一 clientId 在宽限期内回连（典型：浏览器刷新）自动复权；超过宽限期才把控制权移交给最老的剩余客户端；`0` = 立即移交（旧行为） |
+| SERIAL_REJECT_LOG_MS | 30000 | **重复拒绝日志的静默窗口**（毫秒）：页面在串口未打开时会按固定间隔重试（WS 每 1.5s / SSE 每 2s），逐条打印会把日志刷爆。同一 (前缀, 原因) 首次立刻打印，窗口内其余只计数，窗口结束时补一行汇总；`0` = 恢复逐条打印 |
 | SERIAL_PRIVATE_PORTS | (空) | **初始**"仅本机可见"端口：`COM14,COM5`。仅当状态文件**不存在**时作为初始值；之后以界面开关 / 文件为准 |
 | SERIAL_PRIVATE_FILE | (空) | 私有端口状态文件路径（默认走 OS 应用数据目录，见「功能特性」） |
 | SERIAL_WEB_PASSWORD | (空) | Web 远程访问密码：本机访问免密；远程访问需密码登录（未设置时启动可手动输入一次；留空=免密模式，远程可直接访问） |

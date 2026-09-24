@@ -271,7 +271,7 @@ export function createMCPServer(reg: PortRegistry, version: string, opts: { audi
   server.registerTool(
     "serial_xmodem_send",
     {
-      description: "用 **XMODEM** 协议把本地文件发给设备（发送方向，适合只吃 XMODEM 的 bootloader）。变体：`auto`（由对端握手字符决定：'C'=CRC、NAK=校验和）、`crc`、`checksum`、`1k`。逐块等 ACK，超时/NAK 自动重传（1K 连续被拒会自动退回 128 字节块）；同一端口同时只允许一个传输，传输期间普通发送会被拒绝（409）。返回成功与否、字节数、重传次数与吞吐。多路时必须显式指定 port。",
+      description: "用 **XMODEM** 协议把本地文件发给设备（发送方向，适合只吃 XMODEM 的 bootloader）。变体：`auto`（由对端握手字符决定：'C'=CRC、NAK=校验和）、`crc`、`checksum`、`1k`。逐块等 ACK，超时/NAK 自动重传（1K 连续被拒会自动退回 128 字节块）；同一端口同时只允许一个传输，传输期间普通发送会被拒绝（409）。返回成功与否、字节数、重传次数与吞吐。多路时必须显式指定 port。若对端在 ACK 后有一小段收不了数的窗口（表现为第 1 块成功、下一帧被 CAN），用 `gapMs` 加帧间间隔。",
       inputSchema: z.object({
         port: z.string().optional().describe(PORT_HINT),
         path: z.string().describe("要发送的文件路径（绝对路径，或相对服务器进程当前目录）"),
@@ -280,9 +280,10 @@ export function createMCPServer(reg: PortRegistry, version: string, opts: { audi
         handshakeMs: z.number().optional().describe("等对端握手字符的超时（毫秒），默认 10000；传 0 = 一直等"),
         maxRetries: z.number().optional().describe("每块重试上限，默认 10；传 0 = 不限次数（一直等到回应或取消）"),
         padByte: z.number().optional().describe("末块补位字节，默认 26（0x1A）"),
+        gapMs: z.number().optional().describe("帧间强制间隔（毫秒），默认 0（第 2 帧起生效）。部分 ROM bootloader 回完 ACK 后有一小段收不了数的窗口，紧接着发下一帧会被当垃圾 → NAK/CAN；这类设备配 10~20 即可稳定（实测 ALPS FPGA ROM 需 10~20）"),
       }),
     },
-    async ({ port, path: filePath, mode, timeoutMs, handshakeMs, maxRetries, padByte }) => {
+    async ({ port, path: filePath, mode, timeoutMs, handshakeMs, maxRetries, padByte, gapMs }) => {
       const target = resolveTarget(port);
       if (!target.ok) return { content: [{ type: "text", text: `❌ ${target.error}` }], isError: true };
       const file = String(filePath || "");
@@ -301,6 +302,7 @@ export function createMCPServer(reg: PortRegistry, version: string, opts: { audi
           handshakeTimeoutMs: optNum(handshakeMs, 0),
           maxRetries: optNum(maxRetries, 0),
           padByte: Number.isFinite(Number(padByte)) ? Number(padByte) : undefined,
+          gapMs: optNum(gapMs, 0),
         });
         const head = res.ok ? "✅ XMODEM 发送完成" : "❌ XMODEM 发送失败";
         const text = `${head}：${target.session.port} (${file})\n`

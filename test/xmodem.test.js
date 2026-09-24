@@ -32,6 +32,7 @@ function makeReceiver(opts = {}) {
       sawEot++;
       if (opts.nakFirstEot && sawEot === 1) return send(X.NAK);
       done = true;
+      if (opts.pingBeforeAck) send(X.CRC_CHAR);   // 接收端在等下一块/等 EOT 时会周期性 ping 'C'
       return send(X.ACK);
     }
     if (!frame) {
@@ -65,6 +66,7 @@ function makeReceiver(opts = {}) {
     state.blocks++;
     expectSeq = nth;
     chunks.push(payload);
+    if (opts.pingBeforeAck) send(X.CRC_CHAR);   // 接收端在等下一块时会周期性 ping 'C'
     send(X.ACK);
   }
 
@@ -231,4 +233,45 @@ test("一直等模式下取消要立刻生效（不能卡在无限等待里）",
   assert.equal(res.ok, false);
   assert.match(res.error || "", /取消/);
   assert.ok(dt < 2000, `取消应立刻生效，实际 ${dt} ms`);
+});
+
+test("等 ACK 期间对端 ping 'C' 不能被当成应答（否则重传 → 对端收到重复块号 → CAN）", async () => {
+  const src = bytesOf(900, (i) => i * 5 + 1);          // 8 块
+  const { io, recv } = makeLink({ crc: true, pingBeforeAck: true });
+  const res = await new XmodemSender(io, { mode: "crc", timeoutMs: 50 }).send(src);
+  assert.equal(res.ok, true, "对端 ping 'C' 时仍应传完：" + (res.error || ""));
+  assert.equal(res.retries, 0, "ping 'C' 不该触发任何重传，实际 " + res.retries);
+  assert.equal(recv.stats.blocks, 8, "8 块都该被接收，实际 " + recv.stats.blocks);
+  assert.equal(Buffer.compare(recv.bytes().subarray(0, src.length), src), 0, "数据应完整");
+});
+
+test("gapMs：每帧（含第 1 帧）写之前都插间隔，数据仍完整", async () => {
+  const GAP = 100;
+  const src = bytesOf(300, (i) => i + 7);                 // 3 块
+  const { io, recv } = makeLink({ crc: true });
+  const at = [];
+  const counting = {
+    write: async (buf) => { at.push(Date.now()); return io.write(buf); },
+    read: io.read,
+  };
+  const t0 = Date.now();
+  const res = await new XmodemSender(counting, { mode: "crc", timeoutMs: 50, gapMs: GAP }).send(src);
+  assert.equal(res.ok, true, "应成功：" + (res.error || ""));
+  assert.equal(at.length, 4, `3 块 + EOT = 4 帧，实际 ${at.length}`);
+  let prev = t0;
+  for (let i = 0; i < at.length; i++) {
+    const dt = at[i] - prev;
+    assert.ok(dt >= GAP - 20, `第 ${i + 1} 帧前应有 ≥${GAP - 20}ms 间隔（第 1 帧也算），实际 ${dt} ms`);
+    prev = at[i];
+  }
+  assert.equal(Buffer.compare(recv.bytes().subarray(0, src.length), src), 0, "间隔不影响数据完整性");
+});
+
+test("gapMs=0（默认）不引入任何额外等待", async () => {
+  const src = bytesOf(300, (i) => i);
+  const { io } = makeLink({ crc: true });
+  const t0 = Date.now();
+  const res = await new XmodemSender(io, { mode: "crc", timeoutMs: 50 }).send(src);
+  assert.equal(res.ok, true, "应成功：" + (res.error || ""));
+  assert.ok(Date.now() - t0 < 200, `默认不该有帧间等待，实际 ${Date.now() - t0} ms`);
 });

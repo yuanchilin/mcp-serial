@@ -14,6 +14,7 @@ import { PortRegistry, type Audience } from "./port-registry.js";
 import { getViewerHTML } from "./viewer-html.js";
 import { SerialPort } from "serialport";
 import type { SendRequestBody, ConnectRequestBody } from "./types.js";
+import { createThrottledLogger } from "./log-throttle.js";
 
 // ============================================================================
 // MCP Server 工厂类型
@@ -23,6 +24,18 @@ type MCPServerFactory = (registry: PortRegistry, version: string, opts: { audien
 // ============================================================================
 // 安全 / 健壮性 公共工具
 // ============================================================================
+
+/**
+ * 重复拒绝日志限流：页面在串口未打开时 WS 每 1.5s、SSE 每 2s 重试，
+ * 逐条打印会把日志刷爆（重启后串口尚未打开的那段时间尤其明显）。
+ * 首次立刻打印、窗口内压掉、窗口末补一行汇总；`SERIAL_REJECT_LOG_MS=0` 恢复逐条打印。
+ */
+const logReject = createThrottledLogger({
+  windowMs: (() => {
+    const v = Number(process.env.SERIAL_REJECT_LOG_MS ?? 30000);
+    return Number.isFinite(v) && v >= 0 ? v : 30000;
+  })(),
+});
 
 /** 请求体上限：64KB，超限返回 413，防止内存耗尽 DoS */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -596,14 +609,14 @@ export function startWebServer(
     const wantedPort = (wsUrl.searchParams.get("port") || "").trim();
     // 远程受众：私有端口一律不挂载（连存在性都不确认）
     if (wsAudience === "remote" && wantedPort && registry.isPrivate(wantedPort)) {
-      console.error(`[WebServer] WS 拒绝连接: ${wantedPort} 对远程不可见`);
+      logReject("[WebServer] WS 拒绝连接", `${wantedPort} 对远程不可见`);
       try { ws.close(1008, "not found"); } catch { /* 忽略 */ }
       return;
     }
     // 按端口挂载：多路且未指定 port 时拒绝连接，避免把 A 口数据推给在看 B 口的人
     const resolved = registry.resolve(wantedPort, wsAudience);
     if (!resolved.ok) {
-      console.error(`[WebServer] WS 拒绝连接: ${resolved.error}`);
+      logReject("[WebServer] WS 拒绝连接", String(resolved.error));
       try { ws.close(1008, "port required"); } catch { /* 忽略 */ }
       return;
     }
@@ -773,6 +786,7 @@ async function handleXmodemSend(
       handshakeTimeoutMs: num("handshakeMs", 10000, 0, 3600000),   // 0 = 一直等
       maxRetries: num("retries", 10, 0, 100000),                   // 0 = 不限次数
       padByte: num("pad", 0x1a, 0, 255),
+      gapMs: num("gapMs", 0, 0, 5000),                             // 帧间间隔（见 xmodem.ts gapMs）
     });
     res.writeHead(result.ok ? 200 : 502, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ...result, port: session.port, label }));

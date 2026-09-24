@@ -4,6 +4,8 @@
 //  · 握手由**接收端**发起：先等 'C'（CRC 模式）；收到 NAK 则退回校验和模式
 //  · 重传：每块最多 maxRetries 次（超时与 NAK 都算）；1K 连续 3 次被 NAK 自动退回 128B
 //    （退回时块号不变、只把该块的 128 字节先发出去，这正是 128B-only 接收端期望的行为）
+//  · 帧间间隔：可选 gapMs（默认 0）——每帧（含第 1 帧）写之前先等一会儿，规避对"帧到达时机"
+//    敏感的 ROM（详见 XmodemOptions.gapMs）
 //  · 取消：AbortSignal，随时可中断，返回 ok:false / error:'已取消'
 //  只依赖 XmodemIO（写字节 + 按超时读字节），所以单元测试可以直接喂脚本化 IO。
 //  协议参考：XMODEM 规范（SOH/STX、块号与反码、CRC-16/XMODEM、EOT/ACK）
@@ -61,6 +63,18 @@ export interface XmodemOptions {
   maxRetries?: number;
   /** 末块补位字节（默认 0x1A） */
   padByte?: number;
+  /**
+   * **帧间强制间隔**（毫秒，默认 0）：每写一帧（块或 EOT）之前先等这么久，**第 1 帧也算**。
+   *
+   * 为什么需要：部分 ROM bootloader 对"帧的到达时机"敏感 ——
+   *   · 收到握手 'C' 的同一瞬间就发第 1 帧：它会 ACK 收下，但内部状态没对，**紧接着第 2 帧被 CAN**；
+   *   · 回完 ACK 后有一小段"收不了数"的窗口（写 SRAM/Flash、重挂 RX），紧接着发下一帧会被当垃圾。
+   * 给它一个固定间隔就稳了。实测（ALPS FPGA ROM @115200，116 KB / 912 块）：
+   * gapMs=0 时第 1 块 ACK 成功、第 2 帧必被 CAN；加间隔后全程 0 重传。
+   *
+   * 对端在等数据期间会一直发握手字符（'C'/NAK），所以"第 1 帧前也等一下"不会错过握手窗口。
+   */
+  gapMs?: number;
   onProgress?: (p: XmodemProgress) => void;
   signal?: AbortSignal;
 }
@@ -108,14 +122,31 @@ export function buildBlock(blockNo: number, payload: Buffer, useCrc: boolean): B
 
 export class XmodemSender {
   private pending = Buffer.alloc(0);
-  private opt: Required<Pick<XmodemOptions, "timeoutMs" | "handshakeTimeoutMs" | "maxRetries" | "padByte">> & XmodemOptions;
+  /** 已写出的帧数（数据块 + EOT）：用于判断"要不要先等帧间间隔"（首帧不等） */
+  private framesWritten = 0;
+  private opt: Required<Pick<XmodemOptions, "timeoutMs" | "handshakeTimeoutMs" | "maxRetries" | "padByte" | "gapMs">> & XmodemOptions;
 
   constructor(private io: XmodemIO, opts: XmodemOptions = {}) {
-    this.opt = { timeoutMs: 3000, handshakeTimeoutMs: 10000, maxRetries: 10, padByte: 0x1a, ...opts };
+    this.opt = { timeoutMs: 3000, handshakeTimeoutMs: 10000, maxRetries: 10, padByte: 0x1a, gapMs: 0, ...opts };
   }
 
   private checkAbort(): void {
     if (this.opt.signal?.aborted) throw new XmodemCancelled("已取消");
+  }
+
+  /**
+   * 写一帧（数据块或 EOT）：先等 gapMs 再写 —— 见 XmodemOptions.gapMs。
+   * **第 1 帧也要等**（不是"紧跟握手 'C' 就发"）：实测 ALPS FPGA ROM 上，第 1 帧紧跟 'C' 时
+   * 会"ACK 收下但状态不对"，紧接着第 2 帧就被 CAN；让它等一次就正常。
+   * 重传同一帧同样先等（无害，且能救回被 NAK 的情况）。
+   */
+  private async writeFrame(buf: Buffer): Promise<void> {
+    if (this.opt.gapMs > 0) {
+      await new Promise((r) => setTimeout(r, this.opt.gapMs));
+      this.checkAbort();
+    }
+    await this.io.write(buf);
+    this.framesWritten++;
   }
 
   /** 读一个字节（先吃内部缓冲），超时返回 null */
@@ -134,8 +165,16 @@ export class XmodemSender {
     return b;
   }
 
-  /** 等一个"我们关心的"控制字节；timeoutMs <= 0 表示**一直等**（直到有回应或取消） */
-  private async waitControl(timeoutMs: number): Promise<number | null> {
+  /**
+   * 等一个"我们关心的"控制字节；timeoutMs <= 0 表示**一直等**（直到有回应或取消）。
+   *
+   * `acceptCrc` 决定 `'C'` 算不算有效应答：
+   *   · 握手阶段要（`'C'` = 对端发起 CRC 模式）→ true
+   *   · 等块 ACK / EOT ACK 时**不能要** —— 接收端在等下一块时会周期性 ping `'C'`，
+   *     把它当应答会让发送端误判"没收到 ACK"→ 重传同一块 → 对端收到重复块号 → CAN。
+   *     （实测 ALPS FPGA ROM：把 'C' 当应答时表现为"第 1 块成功、重传 1 次、随后 CAN"。）
+   */
+  private async waitControl(timeoutMs: number, acceptCrc = true): Promise<number | null> {
     const forever = !(timeoutMs > 0);
     const deadline = forever ? Infinity : Date.now() + timeoutMs;
     for (;;) {
@@ -151,8 +190,9 @@ export class XmodemSender {
         continue;
       }
       if (b === X.SOH || b === X.STX) continue; // 对端自己的数据，忽略
-      if (b === X.ACK || b === X.NAK || b === X.CAN || b === X.CRC_CHAR) return b;
-      // 其它字节（日志/回显）忽略
+      if (b === X.ACK || b === X.NAK || b === X.CAN) return b;
+      if (acceptCrc && b === X.CRC_CHAR) return b;
+      // 其它字节（等 ACK 期间对端的 'C' ping、日志/回显）忽略
     }
   }
 
@@ -219,9 +259,9 @@ export class XmodemSender {
           this.checkAbort();
           const payload = Buffer.alloc(blockSize, this.opt.padByte);
           data.copy(payload, 0, offset, Math.min(offset + blockSize, data.length));
-          await this.io.write(buildBlock(block, payload, crc));
+          await this.writeFrame(buildBlock(block, payload, crc));
           if (attempt > 0) retries++;
-          const r = await this.waitControl(this.opt.timeoutMs);
+          const r = await this.waitControl(this.opt.timeoutMs, false);   // 等 ACK：忽略对端的 'C' ping
           if (r === X.ACK) {
             acked = true;
             break;
@@ -251,9 +291,9 @@ export class XmodemSender {
       emit("finishing");
       for (let attempt = 0; unlimited || attempt <= this.opt.maxRetries; attempt++) {
         this.checkAbort();
-        await this.io.write(Buffer.from([X.EOT]));
+        await this.writeFrame(Buffer.from([X.EOT]));
         if (attempt > 0) retries++;
-        const r = await this.waitControl(this.opt.timeoutMs);
+        const r = await this.waitControl(this.opt.timeoutMs, false);   // 等 EOT 的 ACK：同样忽略 'C' ping
         if (r === X.ACK) return done(true);
         if (r === X.CAN) throw new XmodemPeerAbort();
       }
