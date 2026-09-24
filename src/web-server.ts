@@ -14,7 +14,7 @@ import { PortRegistry, type Audience } from "./port-registry.js";
 import { getViewerHTML } from "./viewer-html.js";
 import { SerialPort } from "serialport";
 import type { SendRequestBody, ConnectRequestBody } from "./types.js";
-import { createThrottledLogger } from "./log-throttle.js";
+import { createThrottledLogger, rejectLogWindowMs } from "./log-throttle.js";
 
 // ============================================================================
 // MCP Server 工厂类型
@@ -27,15 +27,12 @@ type MCPServerFactory = (registry: PortRegistry, version: string, opts: { audien
 
 /**
  * 重复拒绝日志限流：页面在串口未打开时 WS 每 1.5s、SSE 每 2s 重试，
- * 逐条打印会把日志刷爆（重启后串口尚未打开的那段时间尤其明显）。
+ * 逐条打印会把日志刷爆（重启后串口尚未打开的那段时间尤其明显；实际会产生日志的是
+ * **WS 拒绝**这条路径，SSE 那条不打印）。
  * 首次立刻打印、窗口内压掉、窗口末补一行汇总；`SERIAL_REJECT_LOG_MS=0` 恢复逐条打印。
+ * 窗口值由 `rejectLogWindowMs()` 解析（空串按默认，不会误关限流）。
  */
-const logReject = createThrottledLogger({
-  windowMs: (() => {
-    const v = Number(process.env.SERIAL_REJECT_LOG_MS ?? 30000);
-    return Number.isFinite(v) && v >= 0 ? v : 30000;
-  })(),
-});
+const logReject = createThrottledLogger({ windowMs: rejectLogWindowMs() });
 
 /** 请求体上限：64KB，超限返回 413，防止内存耗尽 DoS */
 const MAX_BODY_BYTES = 64 * 1024;

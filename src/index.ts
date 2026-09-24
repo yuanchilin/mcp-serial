@@ -280,7 +280,7 @@ export function createMCPServer(reg: PortRegistry, version: string, opts: { audi
         handshakeMs: z.number().optional().describe("等对端握手字符的超时（毫秒），默认 10000；传 0 = 一直等"),
         maxRetries: z.number().optional().describe("每块重试上限，默认 10；传 0 = 不限次数（一直等到回应或取消）"),
         padByte: z.number().optional().describe("末块补位字节，默认 26（0x1A）"),
-        gapMs: z.number().optional().describe("帧间强制间隔（毫秒），默认 0（第 2 帧起生效）。部分 ROM bootloader 回完 ACK 后有一小段收不了数的窗口，紧接着发下一帧会被当垃圾 → NAK/CAN；这类设备配 10~20 即可稳定（实测 ALPS FPGA ROM 需 10~20）"),
+        gapMs: z.number().optional().describe("帧间强制间隔（毫秒），默认 0；**每帧（含第 1 帧）写之前都等**。部分 ROM bootloader 回完 ACK 后有一小段收不了数的窗口，紧接着发下一帧会被当垃圾 → NAK/CAN；这类设备配 10~20 即可稳定（实测 ALPS FPGA ROM 需 10~20）。间隔期间取消会立刻停，不会干等满间隔"),
       }),
     },
     async ({ port, path: filePath, mode, timeoutMs, handshakeMs, maxRetries, padByte, gapMs }) => {

@@ -275,3 +275,16 @@ test("gapMs=0（默认）不引入任何额外等待", async () => {
   assert.equal(res.ok, true, "应成功：" + (res.error || ""));
   assert.ok(Date.now() - t0 < 200, `默认不该有帧间等待，实际 ${Date.now() - t0} ms`);
 });
+
+test("gapMs：间隔期间的取消要立刻生效（不能干等满一个间隔）", async () => {
+  const GAP = 3000;                                       // 远大于断言阈值
+  const io = { write: async () => {}, read: async () => Buffer.from([0x43]) };   // 'C' 之后不再应答
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 60);                       // 握手成功、正卡在第 1 帧的间隔里时取消
+  const t0 = Date.now();
+  const res = await new XmodemSender(io, { mode: "crc", timeoutMs: 50, gapMs: GAP, signal: ac.signal }).send(bytesOf(300, (i) => i));
+  const dt = Date.now() - t0;
+  assert.equal(res.ok, false, "取消后不该继续传");
+  assert.match(res.error || "", /取消/);
+  assert.ok(dt < 1000, `取消应立刻生效、不等满 ${GAP}ms 间隔，实际 ${dt} ms`);
+});

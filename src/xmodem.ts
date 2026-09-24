@@ -122,8 +122,6 @@ export function buildBlock(blockNo: number, payload: Buffer, useCrc: boolean): B
 
 export class XmodemSender {
   private pending = Buffer.alloc(0);
-  /** 已写出的帧数（数据块 + EOT）：用于判断"要不要先等帧间间隔"（首帧不等） */
-  private framesWritten = 0;
   private opt: Required<Pick<XmodemOptions, "timeoutMs" | "handshakeTimeoutMs" | "maxRetries" | "padByte" | "gapMs">> & XmodemOptions;
 
   constructor(private io: XmodemIO, opts: XmodemOptions = {}) {
@@ -135,6 +133,24 @@ export class XmodemSender {
   }
 
   /**
+   * 等一个帧间间隔；**期间被取消要立刻返回**，不能干等满 gapMs
+   * （否则 gapMs=5000 时点取消要等 5 秒才停，与"取消立刻生效"冲突）。
+   */
+  private async gap(): Promise<void> {
+    const ms = this.opt.gapMs;
+    if (!(ms > 0)) return;
+    const sig = this.opt.signal;
+    if (!sig) { await new Promise((r) => setTimeout(r, ms)); return; }
+    if (sig.aborted) return;
+    await new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout>;
+      const done = (): void => { clearTimeout(timer); sig.removeEventListener("abort", done); resolve(); };
+      timer = setTimeout(done, ms);
+      sig.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  /**
    * 写一帧（数据块或 EOT）：先等 gapMs 再写 —— 见 XmodemOptions.gapMs。
    * **第 1 帧也要等**（不是"紧跟握手 'C' 就发"）：实测 ALPS FPGA ROM 上，第 1 帧紧跟 'C' 时
    * 会"ACK 收下但状态不对"，紧接着第 2 帧就被 CAN；让它等一次就正常。
@@ -142,11 +158,10 @@ export class XmodemSender {
    */
   private async writeFrame(buf: Buffer): Promise<void> {
     if (this.opt.gapMs > 0) {
-      await new Promise((r) => setTimeout(r, this.opt.gapMs));
+      await this.gap();
       this.checkAbort();
     }
     await this.io.write(buf);
-    this.framesWritten++;
   }
 
   /** 读一个字节（先吃内部缓冲），超时返回 null */

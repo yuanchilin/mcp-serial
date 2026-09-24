@@ -7,7 +7,7 @@
 // ============================================================================
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createThrottledLogger } from "../build/log-throttle.js";
+import { createThrottledLogger, rejectLogWindowMs } from "../build/log-throttle.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -54,4 +54,14 @@ test("windowMs=0：恢复逐条打印（排障用）", () => {
   const log = createThrottledLogger({ windowMs: 0, sink: (l) => lines.push(l) });
   for (let i = 0; i < 5; i++) log("P", "A");
   assert.equal(lines.length, 5, "windowMs=0 应逐条打印");
+});
+
+test("SERIAL_REJECT_LOG_MS：没设 / 空串 / 非法值都按默认；0 才是逐条", () => {
+  assert.equal(rejectLogWindowMs({}), 30000, "没设置 → 默认 30s");
+  assert.equal(rejectLogWindowMs({ SERIAL_REJECT_LOG_MS: "" }), 30000, "空串不能当 0（否则静默关掉限流）");
+  assert.equal(rejectLogWindowMs({ SERIAL_REJECT_LOG_MS: "   " }), 30000, "纯空白同理");
+  assert.equal(rejectLogWindowMs({ SERIAL_REJECT_LOG_MS: "abc" }), 30000, "非法值 → 默认");
+  assert.equal(rejectLogWindowMs({ SERIAL_REJECT_LOG_MS: "-5" }), 30000, "负数 → 默认");
+  assert.equal(rejectLogWindowMs({ SERIAL_REJECT_LOG_MS: "0" }), 0, "0 = 逐条打印");
+  assert.equal(rejectLogWindowMs({ SERIAL_REJECT_LOG_MS: "1500" }), 1500, "正常值原样返回");
 });

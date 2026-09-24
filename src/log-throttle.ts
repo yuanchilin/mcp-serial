@@ -19,6 +19,18 @@ export interface ThrottledLoggerOptions {
   sink?: (line: string) => void;
 }
 
+/**
+ * 读环境变量 `SERIAL_REJECT_LOG_MS` 得到静默窗口：
+ * 未设置 / 空串 / 非法值 → 默认 30s；`0` → 逐条打印（排障用）。
+ * 注意**空串不能当 0 用**（`Number("") === 0` 会静默把限流关掉）。
+ */
+export function rejectLogWindowMs(env: NodeJS.ProcessEnv = process.env, dflt = 30000): number {
+  const raw = (env.SERIAL_REJECT_LOG_MS ?? "").trim();
+  if (raw === "") return dflt;
+  const v = Number(raw);
+  return Number.isFinite(v) && v >= 0 ? v : dflt;
+}
+
 /** 造一个限流日志器：`log(prefix, detail)` —— 首次立刻打，窗口内压掉，窗口末补汇总 */
 export function createThrottledLogger(opts: ThrottledLoggerOptions = {}): (prefix: string, detail: string) => void {
   const windowMs = opts.windowMs ?? 30000;
