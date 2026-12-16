@@ -1,5 +1,5 @@
 # Auto detect text files and normalize to LF
-* text=auto
+* text=auto eol=lf
 
 # Shell scripts — keep LF + executable on checkout
 *.sh text eol=lf
