@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { createRequire } from "module";
 import * as readline from "node:readline";
-import { readFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { readFile, writeFile } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
@@ -25,8 +27,6 @@ const WEB_AUTO_OPEN = process.env.WEB_AUTO_OPEN === "true";
  */
 const SERIAL_PORTS_ENV = process.env.SERIAL_PORTS || "";
 
-/** 多串口注册表：进程内唯一的端口状态源 */
-const registry = new PortRegistry(BUFFER_MAX_SIZE);
 // 版本号单一起源：读取 package.json，避免硬编码与发布版本不一致（如 v2.4.2 打印 2.3.0）
 const require = createRequire(import.meta.url);
 const APP_VERSION: string = require("../package.json").version;
@@ -319,6 +319,54 @@ export function createMCPServer(reg: PortRegistry, version: string, opts: { audi
   );
 
   server.registerTool(
+    "serial_xmodem_receive",
+    {
+      description: "用 **XMODEM** 协议从设备接收文件并保存到本地（接收方向：设备 → PC）。`mode`：`crc`（默认，周期发 'C'，CRC16 校验）/ `checksum`（周期发 NAK，8 位校验和）；块长按帧头自动识别 128/1024。校验失败或超时自动回 NAK 重传；重复块去重；收到 EOT 回 ACK 结束并去掉末尾补位字节（可用 `trimPad=false` 关闭）。`handshakeMs=0` = 一直等发送端开始；`maxRetries=0` = 单块无限重试。同一端口同时只允许一个传输（发送/接收共用并发锁）。多路时必须显式指定 port。",
+      inputSchema: z.object({
+        port: z.string().optional().describe(PORT_HINT),
+        path: z.string().describe("接收到的数据保存路径（绝对路径，或相对服务器进程当前目录）"),
+        mode: z.enum(["crc", "checksum"]).optional().describe("握手与校验方式：crc（默认）/ checksum"),
+        timeoutMs: z.number().optional().describe("单次等待超时（毫秒），默认 3000"),
+        handshakeMs: z.number().optional().describe("等待发送端开始的总时长（毫秒），默认 10000；传 0 = 一直等"),
+        maxRetries: z.number().optional().describe("单块校验失败/超时的重试上限，默认 10；传 0 = 不限次数"),
+        padByte: z.number().optional().describe("末块补位字节，默认 26（0x1A）"),
+        trimPad: z.boolean().optional().describe("是否去掉末尾连续的补位字节，默认 true"),
+      }),
+    },
+    async ({ port, path: filePath, mode, timeoutMs, handshakeMs, maxRetries, padByte, trimPad }) => {
+      const target = resolveTarget(port);
+      if (!target.ok) return { content: [{ type: "text", text: `❌ ${target.error}` }], isError: true };
+      const file = String(filePath || "");
+      if (!file) return { content: [{ type: "text", text: "path 不能为空" }], isError: true };
+      try {
+        const optNum = (v: number | undefined, min: number): number | undefined => {
+          const n = Number(v);
+          return Number.isFinite(n) && n >= min ? n : undefined;
+        };
+        const res = await target.session.xmodemReceive({
+          mode: mode || "crc",
+          label: file,
+          timeoutMs: optNum(timeoutMs, 100),
+          handshakeTimeoutMs: optNum(handshakeMs, 0),
+          maxRetries: optNum(maxRetries, 0),
+          padByte: Number.isFinite(Number(padByte)) ? Number(padByte) : undefined,
+          trimPad,
+        });
+        const head = res.ok ? "✅ XMODEM 接收完成" : "❌ XMODEM 接收失败";
+        const text = `${head}：${target.session.port} → ${file}\n`
+          + `模式 ${res.crc ? "CRC16" : "8 位校验和"} · 块长 ${res.blockSize} B · ${res.receivedBytes} 字节（${res.blocks} 块）· 重传 ${res.retries} 次 · `
+          + `用时 ${(res.elapsedMs / 1000).toFixed(2)} s (${Math.round(res.receivedBytes / Math.max(res.elapsedMs / 1000, 1e-3))} B/s)`
+          + (res.error ? `\n原因：${res.error}` : "");
+        if (!res.ok) return { content: [{ type: "text", text }], isError: true };
+        await writeFile(file, res.data);
+        return { content: [{ type: "text", text }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `错误: ${errText(error)}` }], isError: true };
+      }
+    }
+  );
+
+  server.registerTool(
     "serial_send_file",
     {
       description: "把一个**文件**按原始字节写入指定串口（不追加行尾、不等待响应），用于把固件/HEX/SREC 整份镜像推给板子（二进制安全）。可选分块大小与块间延时；返回发送字节数、耗时与吞吐。多路时必须显式指定 port。",
@@ -452,6 +500,8 @@ function parseSerialPortsEnv(raw: string): Array<{ port: string; baudRate: numbe
 // 主函数
 // ============================================================================
 async function main(): Promise<void> {
+  /** 多串口注册表：进程内唯一的端口状态源（放在 main 内，避免模块被导入时产生副作用） */
+  const registry = new PortRegistry(BUFFER_MAX_SIZE);
   // 启动时密码引导：env 缺失 → 终端给一次手动输入机会（必须在 MCP stdio connect 前，stdin 空闲）
   const pwdFromEnv = process.env.SERIAL_WEB_PASSWORD || "";
   let password = pwdFromEnv;
@@ -518,7 +568,20 @@ async function main(): Promise<void> {
   process.on("SIGTERM", shutdown);
 }
 
-main().catch((error: unknown) => {
-  console.error("Server error:", error);
-  process.exit(1);
-});
+/** 仅作为入口脚本直接运行时才启动服务器（被测试等作为模块导入时不产生副作用） */
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  main().catch((error: unknown) => {
+    console.error("Server error:", error);
+    process.exit(1);
+  });
+}

@@ -125,7 +125,16 @@ export class XmodemSender {
   private opt: Required<Pick<XmodemOptions, "timeoutMs" | "handshakeTimeoutMs" | "maxRetries" | "padByte" | "gapMs">> & XmodemOptions;
 
   constructor(private io: XmodemIO, opts: XmodemOptions = {}) {
-    this.opt = { timeoutMs: 3000, handshakeTimeoutMs: 10000, maxRetries: 10, padByte: 0x1a, gapMs: 0, ...opts };
+    // 注意：调用方可能显式传 undefined（如工具参数未提供），不能让它覆盖默认值
+    const pick = <T>(v: T | undefined, d: T): T => (v === undefined ? d : v);
+    this.opt = {
+      ...opts,
+      timeoutMs: pick(opts.timeoutMs, 3000),
+      handshakeTimeoutMs: pick(opts.handshakeTimeoutMs, 10000),
+      maxRetries: pick(opts.maxRetries, 10),
+      padByte: pick(opts.padByte, 0x1a),
+      gapMs: pick(opts.gapMs, 0),
+    };
   }
 
   private checkAbort(): void {
@@ -143,9 +152,8 @@ export class XmodemSender {
     if (!sig) { await new Promise((r) => setTimeout(r, ms)); return; }
     if (sig.aborted) return;
     await new Promise<void>((resolve) => {
-      let timer: ReturnType<typeof setTimeout>;
       const done = (): void => { clearTimeout(timer); sig.removeEventListener("abort", done); resolve(); };
-      timer = setTimeout(done, ms);
+      const timer = setTimeout(done, ms);
       sig.addEventListener("abort", done, { once: true });
     });
   }
@@ -313,6 +321,312 @@ export class XmodemSender {
         if (r === X.CAN) throw new XmodemPeerAbort();
       }
       return done(false, "EOT 之后没有收到 ACK（对端可能没收到完整数据）");
+    } catch (e) {
+      if (e instanceof XmodemCancelled) return done(false, "已取消");
+      if (e instanceof XmodemPeerAbort) return done(false, "对端发出 CAN，传输被中止");
+      return done(false, e instanceof Error ? e.message : String(e));
+    }
+  }
+}
+
+// ============================================================================
+//  XMODEM 接收端引擎（接收方向：设备 → PC）
+//  · 接收端发起握手：crc 模式周期发 'C'，checksum 模式周期发 NAK
+//  · 块长由帧头自动识别（SOH=128 / STX=1024），两种都能接
+//  · 校验失败或超时回 NAK 请求重发；重复块（ACK 丢失导致）再次 ACK 但不重复写入
+//  · EOT → 回 ACK 结束；trimPad=true（默认）去掉末尾连续的补位字节（默认 0x1A）
+// ============================================================================
+
+export interface XmodemReceiveProgress {
+  phase: "handshake" | "receiving" | "done" | "error";
+  receivedBytes: number;
+  blocks: number;
+  retries: number;
+  blockSize: number;
+  crc: boolean;
+  elapsedMs: number;
+  rateBps: number;
+  message?: string;
+}
+
+export interface XmodemReceiveResult {
+  ok: boolean;
+  data: Buffer;
+  receivedBytes: number;
+  blocks: number;
+  retries: number;
+  crc: boolean;
+  blockSize: number;
+  elapsedMs: number;
+  error?: string;
+}
+
+export interface XmodemReceiveOptions {
+  /** 校验方式：crc（默认，发 'C'）/ checksum（发 NAK）；auto / 1k 在接收方向按 crc 处理（块长由帧头识别） */
+  mode?: XmodemMode;
+  /** 单次等待超时（默认 3000 ms） */
+  timeoutMs?: number;
+  /** 等待发送端开始传输的总时长（默认 10000 ms）；<= 0 表示一直等（期间周期性重发握手字符） */
+  handshakeTimeoutMs?: number;
+  /** 单块校验失败/超时的重试上限（默认 10）；<= 0 表示不限次数 */
+  maxRetries?: number;
+  /** 末块补位字节（默认 0x1A） */
+  padByte?: number;
+  /** 是否去掉末尾连续的补位字节（默认 true） */
+  trimPad?: boolean;
+  onProgress?: (p: XmodemReceiveProgress) => void;
+  signal?: AbortSignal;
+}
+
+export class XmodemReceiver {
+  private pending = Buffer.alloc(0);
+  private opt: Required<Pick<XmodemReceiveOptions, "timeoutMs" | "handshakeTimeoutMs" | "maxRetries" | "padByte" | "trimPad">> & XmodemReceiveOptions;
+
+  constructor(private io: XmodemIO, opts: XmodemReceiveOptions = {}) {
+    // 注意：调用方可能显式传 undefined（如工具参数未提供），不能让它覆盖默认值
+    const pick = <T>(v: T | undefined, d: T): T => (v === undefined ? d : v);
+    this.opt = {
+      ...opts,
+      timeoutMs: pick(opts.timeoutMs, 3000),
+      handshakeTimeoutMs: pick(opts.handshakeTimeoutMs, 10000),
+      maxRetries: pick(opts.maxRetries, 10),
+      padByte: pick(opts.padByte, 0x1a),
+      trimPad: pick(opts.trimPad, true),
+    };
+  }
+
+  private checkAbort(): void {
+    if (this.opt.signal?.aborted) throw new XmodemCancelled("已取消");
+  }
+
+  /** 读一个字节（先吃内部缓冲），超时返回 null */
+  private async readByte(timeoutMs: number): Promise<number | null> {
+    if (this.pending.length > 0) {
+      const b = this.pending[0];
+      this.pending = this.pending.subarray(1);
+      return b;
+    }
+    this.checkAbort();
+    const got = await this.io.read(Math.max(1, timeoutMs));
+    if (!got || got.length === 0) return null;
+    this.pending = Buffer.from(got);
+    const b = this.pending[0];
+    this.pending = this.pending.subarray(1);
+    return b;
+  }
+
+  /** 读满 n 个字节（带总超时）；超时或不足返回 null */
+  private async readExact(n: number, timeoutMs: number): Promise<Buffer | null> {
+    const out = Buffer.allocUnsafe(n);
+    let off = 0;
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    while (off < n) {
+      this.checkAbort();
+      if (this.pending.length > 0) {
+        const take = Math.min(n - off, this.pending.length);
+        this.pending.copy(out, off, 0, take);
+        this.pending = this.pending.subarray(take);
+        off += take;
+        continue;
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) return null;
+      const got = await this.io.read(left);
+      if (!got || got.length === 0) {
+        this.checkAbort();
+        return null;
+      }
+      this.pending = Buffer.from(got);
+    }
+    return out;
+  }
+
+  private async writeCtrl(byte: number): Promise<void> {
+    this.checkAbort();
+    await this.io.write(Buffer.from([byte]));
+  }
+
+  /** 等下一帧起始字节（SOH/STX/EOT/CAN），其它噪声字节忽略 */
+  private async waitFrameStart(timeoutMs: number): Promise<number | null> {
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    for (;;) {
+      this.checkAbort();
+      const left = deadline - Date.now();
+      if (left <= 0) return null;
+      const b = await this.readByte(left);
+      if (b === null) {
+        this.checkAbort();
+        return null;
+      }
+      if (b === X.SOH || b === X.STX || b === X.EOT || b === X.CAN) return b;
+    }
+  }
+
+  /** 发送握手字符并等发送端开始发数据；返回校验方式与首字节（SOH/STX/EOT） */
+  private async handshake(): Promise<{ crc: boolean; firstByte: number } | null> {
+    const crc = this.opt.mode !== "checksum";
+    const hsChar = crc ? X.CRC_CHAR : X.NAK;
+    const forever = !(this.opt.handshakeTimeoutMs > 0);
+    const deadline = forever ? Infinity : Date.now() + this.opt.handshakeTimeoutMs;
+    await this.writeCtrl(hsChar);
+    for (;;) {
+      this.checkAbort();
+      const left = forever ? this.opt.timeoutMs : Math.min(this.opt.timeoutMs, deadline - Date.now());
+      if (!forever && left <= 0) return null;
+      const b = await this.readByte(left);
+      if (b === null) {
+        this.checkAbort();
+        if (!forever && Date.now() >= deadline) return null;
+        await this.writeCtrl(hsChar); // 周期性重发握手字符
+        continue;
+      }
+      if (b === X.SOH || b === X.STX || b === X.EOT) return { crc, firstByte: b };
+      if (b === X.CAN) throw new XmodemPeerAbort();
+    }
+  }
+
+  async receive(): Promise<XmodemReceiveResult> {
+    const t0 = Date.now();
+    let receivedBytes = 0;
+    let blocks = 0;
+    let retries = 0;
+    let blockSize = 128;
+    let crc = true;
+    const chunks: Buffer[] = [];
+
+    const emit = (phase: XmodemReceiveProgress["phase"], message?: string): void => {
+      const elapsedMs = Date.now() - t0;
+      this.opt.onProgress?.({
+        phase,
+        receivedBytes,
+        blocks,
+        retries,
+        blockSize,
+        crc,
+        elapsedMs,
+        rateBps: Math.round(receivedBytes / Math.max(elapsedMs / 1000, 1e-3)),
+        message,
+      });
+    };
+
+    const done = (ok: boolean, error?: string): XmodemReceiveResult => {
+      let data = Buffer.alloc(0);
+      if (ok) {
+        data = Buffer.concat(chunks);
+        if (this.opt.trimPad && data.length > 0) {
+          const pad = this.opt.padByte & 0xff;
+          let end = data.length;
+          while (end > 0 && data[end - 1] === pad) end--;
+          data = data.subarray(0, end);
+        }
+        data = Buffer.from(data);
+        receivedBytes = data.length;
+      }
+      emit(ok ? "done" : "error", error);
+      return { ok, data, receivedBytes: data.length, blocks, retries, crc, blockSize, elapsedMs: Date.now() - t0, error };
+    };
+
+    try {
+      const hs = await this.handshake();
+      if (!hs) {
+        return done(false, "发送端没有开始传输（握手超时）—— 确认设备已进入 XMODEM 发送模式");
+      }
+      crc = hs.crc;
+      emit("handshake");
+
+      const unlimited = !(this.opt.maxRetries > 0);
+      let expecting = 1;
+      let lastSeq: number | null = null;
+      let firstHeader: number | null = hs.firstByte;
+      let finished = false;
+      let guard = 0;
+
+      while (!finished) {
+        if (++guard > 1_000_000) return done(false, "帧数异常，已中止");
+        let accepted = false;
+        for (let attempt = 0; unlimited || attempt <= this.opt.maxRetries; attempt++) {
+          this.checkAbort();
+          let header: number | null = firstHeader;
+          firstHeader = null;
+          if (header === null) header = await this.waitFrameStart(this.opt.timeoutMs);
+
+          const fail = async (reason: string, clearPending = false): Promise<void> => {
+            const canRetry = unlimited || attempt < this.opt.maxRetries;
+            if (canRetry) {
+              if (clearPending) this.pending = Buffer.alloc(0); // 超时/半帧：丢弃可能残留的残片
+              retries++;
+              await this.writeCtrl(X.NAK);
+              emit("receiving", `${reason}，已发送 NAK 请求重发（第 ${retries} 次重试）`);
+            }
+          };
+
+          if (header === null) {
+            await fail(`等待第 ${expecting} 块超时`, true);
+            continue;
+          }
+          if (header === X.CAN) throw new XmodemPeerAbort();
+          if (header === X.EOT) {
+            await this.writeCtrl(X.ACK);
+            finished = true;
+            accepted = true;
+            break;
+          }
+          if (header !== X.SOH && header !== X.STX) continue;
+
+          blockSize = header === X.STX ? 1024 : 128;
+          const checkBytes = crc ? 2 : 1;
+          const rest = await this.readExact(2 + blockSize + checkBytes, this.opt.timeoutMs);
+          if (!rest) {
+            await fail(`第 ${expecting} 块数据不完整或超时`, true);
+            continue;
+          }
+          const seq = rest[0];
+          const inv = rest[1];
+          const payload = rest.subarray(2, 2 + blockSize);
+          const tail = rest.subarray(2 + blockSize);
+          if (((seq + inv) & 0xff) !== 0xff) {
+            await fail(`第 ${seq} 块帧头校验失败`);
+            continue;
+          }
+          const checkOk = crc
+            ? (((tail[0] << 8) | tail[1]) === crc16(payload))
+            : (tail[0] === checksum8(payload));
+
+          if (seq === expecting) {
+            if (!checkOk) {
+              await fail(`第 ${seq} 块校验错误`);
+              continue;
+            }
+            chunks.push(Buffer.from(payload));
+            receivedBytes += payload.length;
+            blocks++;
+            lastSeq = seq;
+            expecting = (seq + 1) & 0xff;
+            await this.writeCtrl(X.ACK);
+            emit("receiving");
+            accepted = true;
+            break;
+          }
+          if (lastSeq !== null && seq === lastSeq) {
+            // 上一块的 ACK 丢失导致发送端重发：再次 ACK，但不重复写入
+            await this.writeCtrl(X.ACK);
+            emit("receiving", `收到重复块 ${seq}，已再次确认`);
+            accepted = true;
+            break;
+          }
+          // 块号不连续：协议已失步，发 CAN 中止
+          await this.writeCtrl(X.CAN);
+          await this.writeCtrl(X.CAN);
+          return done(false, `块号不连续：期望 ${expecting}，收到 ${seq}`);
+        }
+        if (finished) break;
+        if (!accepted) {
+          await this.writeCtrl(X.CAN);
+          await this.writeCtrl(X.CAN);
+          return done(false, `第 ${expecting} 块连续校验失败或超时`);
+        }
+      }
+      return done(true);
     } catch (e) {
       if (e instanceof XmodemCancelled) return done(false, "已取消");
       if (e instanceof XmodemPeerAbort) return done(false, "对端发出 CAN，传输被中止");

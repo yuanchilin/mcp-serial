@@ -3,7 +3,11 @@ import { RingBuffer } from "./ring-buffer.js";
 import { SerialPort } from "serialport";
 import type { ServerResponse } from "http";
 import type { WebSocket } from "ws";
-import { XmodemSender, type XmodemIO, type XmodemOptions, type XmodemResult } from "./xmodem.js";
+import {
+  XmodemSender, XmodemReceiver,
+  type XmodemIO, type XmodemOptions, type XmodemResult,
+  type XmodemReceiveOptions, type XmodemReceiveResult,
+} from "./xmodem.js";
 
 // ============================================================================
 // SSE 客户端信息
@@ -30,6 +34,12 @@ interface WSClient {
   /** 来源地址（用于"仅本机可见"切换时踢掉远程连接） */
   ip?: string;
 }
+
+/**
+ * 慢客户端背压上限（字节）：单个 SSE/WS 客户端待发送积压超过该值就断开它，
+ * 避免高速串口输出时慢消费者无限占用进程内存（其他客户端不受影响）。
+ */
+const MAX_CLIENT_BACKLOG_BYTES = 4 * 1024 * 1024;
 
 // ============================================================================
 // 持久化串口监视器 - 保持串口打开，持续接收数据
@@ -67,6 +77,14 @@ export class SerialMonitor {
   private xferSink: ((b: Buffer) => void) | null = null;
   /** 正在进行的 XMODEM 传输（用于并发保护与取消） */
   private xferAbort: AbortController | null = null;
+
+  /** 等待新数据到达的监听器（serial_send 事件驱动判定响应结束，不再轮询） */
+  private dataWaiters = new Set<() => void>();
+  /** 广播聚合：短窗口内合并连续小包，减少 SSE/WS 推送与前端渲染次数 */
+  private pendingBroadcastText = "";
+  private pendingBroadcastBytes: Buffer[] = [];
+  private pendingBroadcastBytesLen = 0;
+  private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(bufferMaxSize: number) {
     this.buffer = new RingBuffer(bufferMaxSize);
@@ -122,9 +140,66 @@ export class SerialMonitor {
     if (complete.length > 0) {
       const text = complete.toString("utf-8");
       this.buffer.append(text);
-      this.broadcastSSE(text);
-      this.broadcastWS(complete); /* 包含跨 chunk 拼接后的完整 UTF-8 字节 */
+      this.notifyDataWaiters();
+      this.queueBroadcast(text, complete); /* 包含跨 chunk 拼接后的完整 UTF-8 字节 */
     }
+  }
+
+  /** 订阅/取消订阅新数据通知（供 serial_send 等事件驱动等待） */
+  private subscribeData(listener: () => void): () => void {
+    this.dataWaiters.add(listener);
+    return () => {
+      this.dataWaiters.delete(listener);
+    };
+  }
+
+  /** 通知等待者：缓冲里已有新数据（在 append 之后同步调用） */
+  private notifyDataWaiters(): void {
+    for (const listener of [...this.dataWaiters]) {
+      try {
+        listener();
+      } catch {
+        /* 监听器异常不能影响收数据 */
+      }
+    }
+  }
+
+  /**
+   * 把本次收到的数据排进推送队列：短窗口（16ms）内合并成一次广播；
+   * 累积到 4KB 时立即 flush，避免大块数据被窗口人为延迟。
+   */
+  private queueBroadcast(text: string, bytes: Buffer): void {
+    this.pendingBroadcastText += text;
+    this.pendingBroadcastBytes.push(bytes);
+    this.pendingBroadcastBytesLen += bytes.length;
+    if (this.pendingBroadcastBytesLen >= 4096) {
+      this.flushBroadcast();
+      return;
+    }
+    if (!this.broadcastTimer) {
+      this.broadcastTimer = setTimeout(() => {
+        this.broadcastTimer = null;
+        this.flushBroadcast();
+      }, 16);
+      // 空闲进程无需为一次推送保持存活；测试/服务仍由其他句柄保活
+      if (typeof this.broadcastTimer.unref === "function") this.broadcastTimer.unref();
+    }
+  }
+
+  /** 立即把聚合中的数据推给所有 SSE/WS 客户端（保证顺序与及时性） */
+  private flushBroadcast(): void {
+    if (this.broadcastTimer) {
+      clearTimeout(this.broadcastTimer);
+      this.broadcastTimer = null;
+    }
+    const text = this.pendingBroadcastText;
+    const chunks = this.pendingBroadcastBytes;
+    this.pendingBroadcastText = "";
+    this.pendingBroadcastBytes = [];
+    this.pendingBroadcastBytesLen = 0;
+    if (!text) return;
+    this.broadcastSSE(text);
+    this.broadcastWS(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
   }
 
   /** 打开串口并开始监听 */
@@ -221,14 +296,16 @@ export class SerialMonitor {
     return new Promise((resolve, reject) => {
       const preSendOffset = this.buffer.totalBytes;
       const sp = this.serialPort!;
-      let polling = true;
       let settled = false;
+      let writeDone = false;
       let timeoutId: NodeJS.Timeout | null = null;
-      let pollTimer: NodeJS.Timeout | null = null;
+      let stableTimer: NodeJS.Timeout | null = null;
+      let unsubscribe: (() => void) | null = null;
 
       const cleanup = () => {
-        if (timeoutId) clearTimeout(timeoutId);
-        if (pollTimer) clearTimeout(pollTimer);
+        if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; }
+        if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+        if (unsubscribe) { unsubscribe(); unsubscribe = null; }
       };
 
       const buildResponse = (text: string): string => {
@@ -288,20 +365,56 @@ export class SerialMonitor {
       const finish = (callback: () => string | PromiseLike<string>, shouldReject = false) => {
         if (settled) return;
         settled = true;
-        polling = false;
         cleanup();
         if (shouldReject) {
-          reject(callback() as never);
+          // callback 里可能直接 throw 写入错误：必须捕获后交给 reject，否则异常逃逸且 Promise 永不 settle
+          try {
+            reject(callback());
+          } catch (err) {
+            reject(err);
+          }
           return;
         }
         resolve(callback());
       };
 
+      const currentText = (): string => this.buffer.getSince(preSendOffset).text;
+      let lastTotalBytes = preSendOffset;
+
+      /** timeout 模式：静默窗口计时（有新数据就重置） */
+      const armStableTimer = () => {
+        if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+        stableTimer = setTimeout(() => {
+          if (settled) return;
+          finish(() => currentText() || "(无响应)");
+        }, stableThreshold);
+      };
+
+      /**
+       * 数据到达事件驱动：有新数据就检查是否满足结束条件，不再 50ms 轮询。
+       * - line/marker/regex/length：满足即立刻结束
+       * - timeout：每次新数据重置静默窗口，静默满 stableThreshold 即结束
+       */
+      const checkResponse = () => {
+        if (settled) return;
+        const total = this.buffer.totalBytes;
+        if (total > lastTotalBytes) {
+          lastTotalBytes = total;
+          if (writeDone && mode === "timeout") armStableTimer();
+        }
+        if (!writeDone || mode === "timeout") return;
+        const text = currentText();
+        if (shouldComplete(text)) {
+          finish(() => buildResponse(text) || "(无响应)");
+        }
+      };
+
       timeoutId = setTimeout(() => {
         if (settled) return;
-        const { text } = this.buffer.getSince(preSendOffset);
-        finish(() => buildResponse(text) || "(超时 - 无响应)");
+        finish(() => buildResponse(currentText()) || "(超时 - 无响应)");
       }, timeout);
+
+      unsubscribe = this.subscribeData(checkResponse);
 
       sp.write(command + lineEnding, (err) => {
         if (err) {
@@ -310,37 +423,11 @@ export class SerialMonitor {
           }, true);
           return;
         }
-
-        let elapsed = 0;
-        const pollInterval = 50;
-        let lastTotalBytes = preSendOffset;
-
-        const poll = () => {
-          if (!polling || settled) return;
-
-          const { text } = this.buffer.getSince(preSendOffset);
-          const currentTotal = this.buffer.totalBytes;
-          elapsed += pollInterval;
-
-          if (currentTotal > lastTotalBytes) {
-            lastTotalBytes = currentTotal;
-            elapsed = 0;
-          }
-
-          if (mode !== "timeout" && shouldComplete(text)) {
-            finish(() => buildResponse(text) || "(无响应)");
-            return;
-          }
-
-          if (mode === "timeout" && elapsed >= stableThreshold) {
-            finish(() => text || "(无响应)");
-            return;
-          }
-
-          pollTimer = setTimeout(poll, pollInterval);
-        };
-
-        pollTimer = setTimeout(poll, pollInterval);
+        if (settled) return;
+        writeDone = true;
+        if (mode === "timeout") armStableTimer();
+        // 写回调前数据可能已到达：立刻检查一次
+        checkResponse();
       });
     });
   }
@@ -422,8 +509,17 @@ export class SerialMonitor {
   replayBufferTo(ws: WebSocket): void {
     const history = this.buffer.getAll();
     if (!history) return;
+    const bytes = Buffer.from(history, "utf-8");
+    let entry: WSClient | undefined;
+    for (const c of this.wsClients) {
+      if (c.ws === ws) { entry = c; break; }
+    }
+    if (entry) {
+      this.writeWS(entry, bytes); // 同样受慢客户端背压保护
+      return;
+    }
     try {
-      ws.send(Buffer.from(history, "utf-8"));
+      ws.send(bytes);
     } catch { /* 连接已失效，忽略 */ }
   }
 
@@ -457,10 +553,25 @@ export class SerialMonitor {
     return kicked;
   }
 
-  broadcastWS(data: Buffer): void {
-    for (const c of this.wsClients) {
-      try { c.ws.send(data); } catch { this.wsClients.delete(c); }
+  /** 写一帧给 WS 客户端；积压超限的慢客户端直接断开（不阻塞其他客户端） */
+  private writeWS(c: WSClient, data: Buffer): void {
+    const ws = c.ws as WebSocket & { bufferedAmount?: number; terminate?: () => void };
+    const backlog = Number(ws.bufferedAmount || 0);
+    if (backlog > MAX_CLIENT_BACKLOG_BYTES) {
+      this.wsClients.delete(c);
+      try { ws.terminate?.(); } catch { /* ignore */ }
+      console.error(`[WS] 慢客户端积压 ${backlog} 字节（超过 ${MAX_CLIENT_BACKLOG_BYTES}），已断开`);
+      return;
     }
+    try {
+      ws.send(data);
+    } catch {
+      this.wsClients.delete(c);
+    }
+  }
+
+  broadcastWS(data: Buffer): void {
+    for (const c of this.wsClients) this.writeWS(c, data);
   }
 
   // ---- SSE 客户端管理 ----
@@ -616,60 +727,57 @@ export class SerialMonitor {
     return oldest;
   }
 
+  /** 写一帧 SSE；积压超限的慢客户端直接断开（返回 false 表示未写入） */
+  private writeSSE(id: string, client: ClientInfo, frame: string): boolean {
+    const res = client.res;
+    if (!res) return false;
+    const backlog = Number(res.writableLength || 0);
+    if (backlog > MAX_CLIENT_BACKLOG_BYTES) {
+      this.sseClients.delete(id);
+      try { res.destroy?.(); } catch { /* ignore */ }
+      console.error(`[SSE] 慢客户端 ${id.slice(0, 8)} 积压 ${backlog} 字节（超过 ${MAX_CLIENT_BACKLOG_BYTES}），已断开`);
+      return false;
+    }
+    try {
+      res.write(frame);
+      return true;
+    } catch {
+      this.sseClients.delete(id);
+      return false;
+    }
+  }
+
   /** 向指定客户端发送事件 */
   sendToClient(clientId: string, eventName: string, data: unknown): void {
     const client = this.sseClients.get(clientId);
     if (!client || !client.res) return;
-    try {
-      const payload = JSON.stringify(data);
-      client.res.write(`event: ${eventName}\ndata: ${payload}\n\n`);
-    } catch {
-      this.sseClients.delete(clientId);
-    }
+    this.writeSSE(clientId, client, `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
   }
 
   /** 广播控制事件给所有客户端 */
   broadcastControlEvent(eventName: string, data: unknown): void {
+    this.flushBroadcast(); // 先落盘聚合中的数据，保持事件先后顺序
     if (this.sseClients.size === 0) return;
     const payload = JSON.stringify(data);
     const eventData = `event: ${eventName}\ndata: ${payload}\n\n`;
-    for (const [, client] of this.sseClients) {
-      if (!client.res) continue;
-      try {
-        client.res.write(eventData);
-      } catch {
-        // dead client, will be cleaned up on close
-      }
-    }
+    for (const [id, client] of this.sseClients) this.writeSSE(id, client, eventData);
   }
 
   /** 广播结构化状态变更事件给所有 SSE 客户端 */
   broadcastStatus(): void {
+    this.flushBroadcast();
     if (this.sseClients.size === 0) return;
     const payload = JSON.stringify(this.getStatus());
     const eventData = `event: status\ndata: ${payload}\n\n`;
-    for (const [, client] of this.sseClients) {
-      if (!client.res) continue;
-      try {
-        client.res.write(eventData);
-      } catch {
-        // dead client
-      }
-    }
+    for (const [id, client] of this.sseClients) this.writeSSE(id, client, eventData);
   }
 
   /** 广播一条自定义 SSE 事件（例如 XMODEM 的 xfer 进度） */
   broadcastEvent(event: string, payload: unknown): void {
+    this.flushBroadcast();
     if (this.sseClients.size === 0) return;
     const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const [, client] of this.sseClients) {
-      if (!client.res) continue;
-      try {
-        client.res.write(frame);
-      } catch {
-        // dead client
-      }
-    }
+    for (const [id, client] of this.sseClients) this.writeSSE(id, client, frame);
   }
 
   // ---- XMODEM 传输（发送方向） ----
@@ -769,6 +877,52 @@ export class SerialMonitor {
     }
   }
 
+  /**
+   * 用 XMODEM 从设备接收数据（接收方向：设备 → PC）。
+   * 并发保护与发送方向共用同一把锁：同一端口同一时刻只允许一个 XMODEM 传输。
+   */
+  async xmodemReceive(
+    opts: XmodemReceiveOptions & { label?: string } = {}
+  ): Promise<XmodemReceiveResult> {
+    if (!this.isActive()) throw new Error("串口未打开");
+    if (this.xferAbort) throw new Error(`串口 ${this.port} 正在 XMODEM 传输中（同一端口不支持并发传输）`);
+    const ac = new AbortController();
+    this.xferAbort = ac;
+    const { io, dispose } = this.makeXmodemIO(ac);
+    this.broadcastEvent("xfer", {
+      state: "start",
+      direction: "recv",
+      port: this.port,
+      label: opts.label || "",
+      totalBytes: 0,
+      mode: opts.mode || "crc",
+      timestamp: Date.now(),
+    });
+    try {
+      const receiver = new XmodemReceiver(io, {
+        ...opts,
+        signal: ac.signal,
+        onProgress: (p) => {
+          this.broadcastEvent("xfer", { state: "progress", direction: "recv", port: this.port, timestamp: Date.now(), ...p });
+          opts.onProgress?.(p);
+        },
+      });
+      const res = await receiver.receive();
+      this.broadcastEvent("xfer", {
+        state: res.ok ? "done" : "error",
+        direction: "recv",
+        port: this.port,
+        timestamp: Date.now(),
+        ...res,
+        data: undefined, // 文件内容不通过 SSE 回传（只发元数据）
+      });
+      return res;
+    } finally {
+      dispose();
+      this.xferAbort = null;
+    }
+  }
+
   /** 广播文本数据给所有 SSE 客户端 */
   broadcastSSE(data: string): void {
     if (this.sseClients.size === 0) return;
@@ -778,18 +932,15 @@ export class SerialMonitor {
       text: data,
     })}\n\n`;
 
-    for (const [, client] of this.sseClients) {
-      if (!client.res) continue;
-      try {
-        client.res.write(eventData);
-      } catch {
-        // dead client
-      }
-    }
+    for (const [id, client] of this.sseClients) this.writeSSE(id, client, eventData);
   }
 
   /** 释放资源：关闭所有 SSE/WS 长连接并断开串口（进程退出时调用） */
   dispose(): void {
+    if (this.broadcastTimer) { clearTimeout(this.broadcastTimer); this.broadcastTimer = null; }
+    this.pendingBroadcastText = "";
+    this.pendingBroadcastBytes = [];
+    this.pendingBroadcastBytesLen = 0;
     if (this.controlReleaseTimer) { clearTimeout(this.controlReleaseTimer); this.controlReleaseTimer = null; }
     this.pendingReleaseController = null;
     for (const [, client] of this.sseClients) {
@@ -819,7 +970,7 @@ export class SerialMonitor {
  * 将 Buffer 分离为「完整 UTF-8 序列」和「末尾不完整字节」两部分。
  * 不完整字节应暂存并拼接到下一 chunk 的开头。
  */
-function splitCompleteUTF8(buffer: Buffer): { complete: Buffer; incomplete: Buffer } {
+export function splitCompleteUTF8(buffer: Buffer): { complete: Buffer; incomplete: Buffer } {
   const len = buffer.length;
 
   // 从末尾向前扫描最多 4 个字节（UTF-8 最长序列）
@@ -853,6 +1004,10 @@ function splitCompleteUTF8(buffer: Buffer): { complete: Buffer; incomplete: Buff
     // (byte & 0xC0) === 0x80: 后续字节 (10xxxxxx)，继续向前
   }
 
-  // 没找到起始字节（全部是后续字节）→ 全部暂存
+  // 没找到起始字节（全部是后续字节，非法 UTF-8 / 二进制数据）：
+  // 长度 ≤ 4 暂存拼接（可能只是截断的起始字节）；更长的垃圾数据直接放行，防止无限挂起。
+  if (buffer.length > 4) {
+    return { complete: buffer, incomplete: Buffer.alloc(0) };
+  }
   return { complete: Buffer.alloc(0), incomplete: buffer };
 }

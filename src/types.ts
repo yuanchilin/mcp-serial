@@ -8,6 +8,10 @@
 export interface Chunk {
   timestamp: number;
   data: string;
+  /** data 的 UTF-8 字节数（缓冲区容量与游标都按字节计） */
+  bytes: number;
+  /** 本块首字节的绝对偏移（用于 getSince 二分定位，不随头部裁剪改变） */
+  start: number;
 }
 
 /** 缓冲区统计信息 */
