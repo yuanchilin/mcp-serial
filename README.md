@@ -10,8 +10,8 @@ MCP 串口终端服务器 — 持久化串口通信 + Web 实时监视器。
 - **Web 实时终端** — 浏览器串口终端 `http://localhost:9721`：左侧设置栏（端口 / 波特率 / 控制权 / 实时统计）+ 顶栏状态徽标，控制权分级（🎮 控制端 / 👁 监视端，可申请 / 强制接管）
 - **界面自适应** — 宽屏侧栏可一键收起（状态本地记忆），窄屏（≤980px）自动收成抽屉；点击区 ≥28px，文字对比度 ≥4.5:1（WCAG AA）
 - **终端外观** — 深色 / 亮色 / 护眼 / 高对比四套配色（界面与终端一起换）+ 字号增减（也支持 Ctrl+滚轮），选择记在浏览器本地
-- **浏览器发文件** — 侧栏「发送文件」把**浏览器所在机器**上的文件按块（默认 16KB，可调块间延时）原始字节直写串口，用于灌固件 / HEX / SREC，带进度与取消
-- **XMODEM 传输** — 侧栏「XMODEM 发送…」用 XMODEM / XMODEM-CRC / XMODEM-1K 协议推文件（适合只吃 XMODEM 的 bootloader）：逐块等 ACK、超时或校验错自动重传、末块自动补位、1K 被拒自动退回 128B；进度（块号/重传/速率）实时显示、可随时取消；同一端口同时只允许一个传输（传输期间普通发送会被拒绝）。MCP 侧对应 `serial_xmodem_send`
+- **浏览器发文件** — 侧栏「文件传输」里的直接发送把**浏览器所在机器**上的文件按块（默认 16KB，可调块间延时）原始字节直写串口，用于灌固件 / HEX / SREC，带进度与取消
+- **XMODEM 传输（发送 + 接收）** — 发送：侧栏「XMODEM 发送…」用 XMODEM / XMODEM-CRC / XMODEM-1K 协议推文件（适合只吃 XMODEM 的 bootloader）：逐块等 ACK、超时或校验错自动重传、末块自动补位、1K 被拒自动退回 128B；接收：侧栏「XMODEM 接收…」让设备发送、本页接收并下载（支持 CRC16 / 8 位校验和，块长 128/1024 按帧头自动识别，坏块回 NAK 重传、重复块去重、收到 EOT 自动去掉末尾补位字节）；进度（块号/重传/速率）实时显示、可随时取消；同一端口同时只允许一个传输（发送与接收共用并发锁，传输期间普通发送会被拒绝）。MCP 侧对应 `serial_xmodem_send` / `serial_xmodem_receive`
 - **终端内容从空开始、历史按需载入** — 新建 WebSocket 连接**默认不补发**缓冲历史（新窗口 / 刷新后是空终端，「清屏」因此是纯窗口行为）；要看服务端缓冲内容点侧栏「载入历史缓冲」（等价于 WS `&replay=1`）
 - **离线可用** — xterm 资源由服务端 `/vendor/xterm.js|css` 本地提供（仅在缺失时回退 CDN），纯局域网 / 断网环境同样可用
 - **SSE / WebSocket 双通道** — 浏览器事件流 + xterm.js 真终端
@@ -49,7 +49,7 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 | 区域 | 内容 |
 |---|---|
 | 顶栏 | ☰ 收起/展开设置栏（宽屏收起整栏、窄屏开合抽屉）、连接状态徽标（端口 · 波特率 · 控制端/监视端）、事件/终端两条通道指示灯、配色（深色/亮色/护眼/高对比）、字号 A−/A+ |
-| 侧栏 | **端口下拉（就是操作端口切换器，选择即切换）** + 刷新、波特率（含「自定义…」）、连接/断开、控制权（当前控制端 + 申请 / 强制接管）、**可见性（仅本机可见，作用于当前这一路）**、清屏 / 复制 / 保存日志 / **载入历史缓冲**、**发送文件**（分块 + 块间延时 + 进度 + 取消）、**XMODEM 发送**（模式选择 + 「一直等」+ 进度 + 取消）、实时统计（已接收 / 缓冲占用 / 数据块 / 运行时长 / 在线客户端） |
+| 侧栏 | **端口下拉（就是操作端口切换器，选择即切换）** + 刷新、波特率（含「自定义…」）、连接/断开、控制权（当前控制端 + 申请 / 强制接管）、**可见性（仅本机可见，作用于当前这一路）**、清屏 / 复制 / 保存日志 / **载入历史缓冲**、**发送文件**（分块 + 块间延时 + 进度 + 取消）、**文件传输**（直接发送 / XMODEM 发送 / XMODEM 接收三个子组，各自模式与「一直等」+ 进度 + 取消）、实时统计（已接收 / 缓冲占用 / 数据块 / 运行时长 / 在线客户端） |
 | 终端 | xterm.js 真终端，点击后直接键盘输入；仅控制端可发送数据（键盘输入与文件传输同一规则） |
 
 - 「清屏」只清浏览器显示与本地缓存，**不影响服务端环形缓冲区**（服务端用 MCP 工具 `serial_clear_buffer`）；它也是**纯粹的窗口行为**：清完刷新页面不会把历史倒回来（见下条）
@@ -60,15 +60,16 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 - 控制权与刷新：**刷新页面不会丢控制权**——控制端断开后有 `SERIAL_CONTROL_GRACE_MS`（默认 10s）宽限期，同一 clientId 回连即自动复权；真断开超过宽限期才自动移交给最老的剩余客户端（宽限期内别人仍可「强制接管」，此时原控制端回来也不会抢回）
 - ⚠️ **可见性开关只在 `http://127.0.0.1:端口` 下可用**（本机判定 = 回环来源）。用局域网 IP（如 `http://192.168.1.10:9721`）打开的页面会被当作**远程**：看不到私有端口、也切不了开关。这是刻意选的严格口径，避免"同一个地址既算本机又算远程"
 - **「仅本机可见」可以在连接之前就设好**：开关作用在**当前选中的那一路**上，端口**没打开也能设**（先把策略定好，打开后对远程即不可见）；只有**已经打开**的那一路才要求是该端口的**本机控制端**（避免本机监视端改在跑端口的暴露状态）。每路的私有状态各自独立、落盘保存，互不影响
-- **发送相关控件如实反映角色**：串口未连接、或当前这一路是**监视端**时，「选择文件并发送…」连同**分块 (KB) / 块间延时**两个参数**一起置灰**（悬停说明原因：需要先「申请控制」或「强制接管」），不再是"点下去才弹提示"；取得控制权后一起恢复。**XMODEM 那一组同样按角色置灰**（模式下拉 / 「一直等」/ 「XMODEM 发送…」/ 「取消发送」），而且**监视端根本不会出现发送进度框**——传输进度只推给该端口的**控制端**页面（别人传完、失败或取消，都不会在监视端留下一个「发送失败」的框）。发送途中若丢了控制权或断开，结束后按钮保持灰着（不会无条件恢复）。服务端的 403 校验仍是最终防线
+- **发送相关控件如实反映角色**：串口未连接、或当前这一路是**监视端**时，「选择文件并发送…」连同**分块 (KB) / 块间延时**两个参数**一起置灰**（悬停说明原因：需要先「申请控制」或「强制接管」），不再是"点下去才弹提示"；取得控制权后一起恢复。**XMODEM 发送 / 接收两组同样按角色置灰**（发送：模式下拉 / 「一直等」/ 「XMODEM 发送…」/ 「取消发送」；接收：接收校验下拉 / 「XMODEM 接收…」），而且**监视端根本不会出现传输进度框**——发送与接收的进度都只推给该端口的**控制端**页面（别人传完、失败或取消，都不会在监视端留下一个「发送失败」的框）。发送途中若丢了控制权或断开，结束后按钮保持灰着（不会无条件恢复）。服务端的 403 校验仍是最终防线
 - 发送文件的 HTTP 接口：`POST /send-file?clientId=<控制端 id>`，请求体即原始字节，单块上限 1MB（前端默认 16KB/块）；非控制端返回 403，串口未打开返回 500
 - **XMODEM 的 HTTP 接口**：`POST /xmodem-send?clientId=&port=&mode=auto|crc|checksum|1k[&timeoutMs=&handshakeMs=&retries=&pad=&gapMs=&label=]`，请求体即整份文件（≤16MB）；返回 `{ok,sentBytes,retries,blockSize,crc,elapsedMs,error?}`（失败 502）。
-  `POST /xmodem-cancel {port,clientId}` 中断进行中的传输；进度通过该端口的 SSE 以 `event: xfer` 推送。
+  **接收**：`POST /xmodem-receive?clientId=&port=&mode=crc|checksum[&timeoutMs=&handshakeMs=&retries=&pad=&trimPad=0&label=]`（无请求体），成功时响应体即接收到的原始字节（`application/octet-stream`），元数据在响应头 `X-Xmodem-Bytes/Blocks/Retries/Crc/Elapsed-Ms`；失败 502 JSON `{ok:false,error,...}`。接收端周期发握手字符（`crc` 发 `'C'` / `checksum` 发 NAK），校验错或超时回 NAK，收到 EOT 回 ACK 结束。
+  `POST /xmodem-cancel {port,clientId}` 中断进行中的传输（发送/接收通用）；进度通过该端口的 SSE 以 `event: xfer` 推送。
   要点：**同一端口同时只允许一个 XMODEM 传输**，传输期间 `/send`、`/send-file` 一律 409；对端串口**不能开回显**（回显的字节会被当成协议应答）；`auto` 模式由对端的握手字符决定校验方式（`'C'`=CRC16，`NAK`=8 位校验和），`1k` 若连续 3 次被 NAK 会自动退回 128 字节块
   - **等 ACK 时会忽略对端的 `'C'` ping**：接收端在等下一块时会周期性重发 `'C'`（XMODEM 的"我还在等"）。**只有握手阶段 `'C'` 才算应答**；等块 ACK / EOT ACK 时只认 `ACK/NAK/CAN`。否则会把 ping 误判成"没收到 ACK"→ 重传同一块 → 对端收到重复块号 → CAN（症状：`sentBytes` 恰好一个块、`retries` ≥ 1、几百毫秒内 CAN，**且与块间间隔无关**）
   - **`gapMs`（帧间间隔，毫秒，默认 `0`；每帧都算，含第 1 帧）**：每写一帧（块或 EOT）之前先等这么久 —— 给"对帧到达时机敏感"的设备用（如回完 ACK 有一小段收不了数的窗口）。对端在等数据期间一直发握手字符，所以第 1 帧前等一下不会错过握手窗口
   - **「一直等」**：`handshakeMs=0` = 不等超时，一直等对端发出握手字符；`retries=0` = 单块无限重传；两者同时为 `0` 就是**传到成功或被取消为止**（页面「XMODEM 发送」下的复选框「一直等（直到对端回应，或我点取消）」默认勾选，勾上即发这两个 `0`）。`timeoutMs`（单块等 ACK）仍按规定值走，不会跟着变成无限
-  - **取消是立刻的**：`POST /xmodem-cancel` 一到达就唤醒正在等应答的那一块（实测 6 ms 内结束，而不是枯等到本块 3s 超时）；页面点「取消发送」同理——按钮立刻变「正在取消…」、进度框立刻收起，不用等协议超时
+  - **取消是立刻的**：`POST /xmodem-cancel` 一到达就唤醒正在等应答的那一块（实测 6 ms 内结束，而不是枯等到本块 3s 超时）；页面点「取消发送 / 取消接收」同理——按钮立刻变「正在取消…」、进度框立刻收起，不用等协议超时
 - **发送前固件体检（只读识别，不改发送内容）**：选中文件后侧栏立刻给出格式与体检结论，颜色分三档（绿=正常 / 黄=有告警 / 红=有校验或格式错误）：
   - `Intel HEX` / `Motorola SREC`（含 S1/S2/S3 地址宽度）/ `裸二进制` / `文本（不是 HEX/SREC）` / `空文件`
   - 数据字节数、记录条数、地址范围与段数、入口地址（HEX 的 03/05、SREC 的 S7/S8/S9）
@@ -98,6 +99,7 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 | serial_send | 向指定串口发送命令并等待响应，支持 timeout / line / marker / regex / length 五种结束策略 |
 | serial_write | 向指定串口发送原始数据（不追加行尾、不等响应），用于逐字符交互输入 |
 | serial_xmodem_send | 用 **XMODEM** 协议把本地文件发给设备（发送方向，适合只吃 XMODEM 的 bootloader）。`mode`：`auto`（按对端握手字符自动选 CRC16 / 8 位校验和）/ `crc` / `checksum` / `1k`；可调 `timeoutMs` / `handshakeMs` / `maxRetries` / `padByte` / `gapMs`（`handshakeMs=0` = 一直等对端握手，`maxRetries=0` = 单块无限重传，`gapMs` = ACK 后到下一帧的帧间间隔，默认 0，见「XMODEM 的 HTTP 接口」）。逐块等 ACK、超时或 NAK 自动重传（1K 被拒自动退回 128B）。返回成功与否、字节数、重传次数与吞吐；同一端口同时只允许一个传输 |
+| serial_xmodem_receive | 用 **XMODEM** 从设备接收数据并保存到本地文件（接收方向，设备 → PC）。`path` 保存路径；`mode`：`crc`（默认，周期发 `'C'`）/ `checksum`（周期发 NAK）；块长按帧头自动识别 128/1024；可调 `timeoutMs` / `handshakeMs` / `maxRetries` / `padByte` / `trimPad`（默认去掉末尾补位字节）。坏块/超时自动回 NAK 重传、重复块去重；返回块数、重传次数、字节数与吞吐 |
 | serial_send_file | 把一个**文件**按原始字节推给**指定串口**（不追加行尾、不等响应；二进制安全）。用于把固件/HEX/SREC 等整份镜像灌给板子（如 UART 加载器）。可选 `chunkSize` / `chunkDelayMs` / `progressEvery`，返回字节数、耗时与吞吐 |
 | serial_status | 查询状态：指定 `port` 看详情；省略则返回所有已打开串口的摘要 |
 | serial_clear_buffer | 清空**指定串口**的环形缓冲区 |
@@ -142,8 +144,11 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 | SERIAL_REJECT_LOG_MS | 30000 | **重复拒绝日志的静默窗口**（毫秒）：页面在串口未打开时会按固定间隔重试（WS 每 1.5s / SSE 每 2s），逐条打印会把日志刷爆。同一 (前缀, 原因) 首次立刻打印，窗口内其余只计数，窗口结束时补一行汇总；`0` = 恢复逐条打印 |
 | SERIAL_PRIVATE_PORTS | (空) | **初始**"仅本机可见"端口：`COM14,COM5`。仅当状态文件**不存在**时作为初始值；之后以界面开关 / 文件为准 |
 | SERIAL_PRIVATE_FILE | (空) | 私有端口状态文件路径（默认走 OS 应用数据目录，见「功能特性」） |
-| SERIAL_WEB_PASSWORD | (空) | Web 远程访问密码：本机访问免密；远程访问需密码登录（未设置时启动可手动输入一次；留空=免密模式，远程可直接访问） |
-| SERIAL_WEB_TOKEN | (空) | 可选访问令牌；设置后 POST/events/WS 需 `Authorization: Bearer` 或 `?token=` |
+| SERIAL_WEB_PASSWORD | (空) | Web 远程访问密码：本机访问免密；远程访问需密码登录（未设置时启动可手动输入一次；留空=免密模式，远程可直接访问）。登录成功写 `HttpOnly; SameSite=Strict` 会话 Cookie；同一 IP 连续失败 5 次锁 60 秒 |
+| SERIAL_WEB_TOKEN | (空) | 可选访问令牌；设置后远程请求必须带 `Authorization: Bearer <token>`、`?token=` 或有效会话（即使未设密码也会强制校验）；与 `SERIAL_WEB_PASSWORD` 同时设置时满足其一即可。浏览器首次用 `/?token=xxx` 打开页面会 302 换取 `HttpOnly` 会话 Cookie 并去掉 URL 里的 token（后续请求走 Cookie，令牌不再留在地址栏/历史/Referer） |
+| SERIAL_WEB_MAX_SESSIONS | 256 | 登录/令牌会话数量上限；超过时淘汰最老的会话 |
+| SERIAL_TRUST_PROXY | (空) | 设为 `1`/`true` 时登录限速按 `X-Forwarded-For` 第一项区分客户端 IP（仅在受信反向代理后启用，否则保持按 socket 地址计数） |
+| SERIAL_ALLOWED_HOSTS | (空) | 额外允许的 Host 名（逗号分隔，用于反向代理 / 自定义域名访问）。默认只允许 `localhost`、`127.0.0.1`、`[::1]`、本机网卡 IP 与本机主机名；Host 不在白名单或 `Origin` 与 Host 不同源的请求一律 403（防 DNS rebinding 与跨站请求） |
 
 ### HTTP 接口（多串口）
 
@@ -168,12 +173,28 @@ mcp-serial          # 或 npx @yuanchilin/mcp-serial
 ```
 src/
 ├── index.ts          # MCP 服务器（SDK v2：McpServer + registerTool + zod v4）+ stdio 传输 + 主入口
-├── web-server.ts     # HTTP 服务器 + REST API + /mcp（Streamable HTTP）
+├── web-server.ts     # HTTP 服务器入口（路由分发 / WebSocket / 启动回退 / openBrowser）
+├── web/
+│   ├── http-utils.ts # HTTP 公共工具（错误、请求体解析、受众判定、会话寻址）
+│   ├── security.ts   # 来源防护（Host 白名单 + Origin 同源）+ 密码/token 认证 + 登录限速
+│   ├── handlers.ts   # REST/SSE 路由处理（控制权 / 文件发送 / XMODEM / 隐私等）
+│   └── mcp-http.ts   # MCP over Streamable HTTP（/mcp，SDK v2）
 ├── serial-monitor.ts # 串口 + SSE 客户端 + 控制权管理
-├── viewer.html       # Web 终端 HTML（自包含单页）
-├── viewer-html.ts    # HTML 加载器
+├── viewer.html       # Web 终端页面骨架（占位符）
+├── viewer.css        # Web 终端样式
+├── viewer/           # Web 终端脚本分片（构建时按文件名 01→07 顺序拼接进单页）
+│   ├── 01-base.js        # 基础工具 / Toast / 状态图标 / 主题字号
+│   ├── 02-layout.js      # 多端口视图 / 自适应布局 / 面板拖拽 / 控制权对话框
+│   ├── 03-status.js      # 状态渲染 / 可见性 / 操作端口切换
+│   ├── 04-channels.js    # SSE / WebSocket / 轮询 / 连接断开 / 控制权申请
+│   ├── 05-terminal.js    # 清屏复制保存 / 固件体检 / 确认对话框
+│   ├── 06-transfer.js    # 发送文件 / XMODEM 发送与接收
+│   └── 07-boot.js        # 滚动 / 波特率 / 启动与终端输入
+├── viewer-html.ts    # 页面加载器（构建产物已内联为自包含单页）
 ├── ring-buffer.ts    # 环形缓冲区
 └── types.ts          # 共享类型
+scripts/
+└── build-assets.mjs  # 构建期资源处理（xterm 复制 + viewer 三件套组装内联）
 ```
 
 > 运行环境：**Node.js ≥ 20**（`@modelcontextprotocol/server` v2 的要求）。
@@ -182,7 +203,8 @@ src/
 
 | 命令 | 说明 |
 |---|---|
-| `npm run build` | 编译 TypeScript（并把 xterm 与 `viewer.html` 复制进 `build/`） |
+| `npm run build` | 编译 TypeScript，并执行 `scripts/build-assets.mjs`（复制 xterm 资源、把 `viewer.html` + `viewer.css` + `viewer/*.js` 组装内联为自包含的 `build/viewer.html`） |
+| `npm run lint` | ESLint 检查（JS/TS/测试/脚本；配置见 `eslint.config.js`） |
 | `npm start` | 启动编译后的服务器 |
 | `npm test` | 单元测试（`node --test`，会先自动 build） |
 | `npm run smoke` | 启动自检：真起一次进程，断言启动横幅里的版本 == `package.json` 版本 |

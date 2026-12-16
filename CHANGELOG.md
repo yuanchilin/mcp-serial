@@ -3,6 +3,44 @@
 > 本仓库从 2.6.0 起维护更新记录。更早的版本（2.1.x ~ 2.4.x）见 `git log` 与 git tag；
 > npm 上的 `2.5.0` 未在本仓库留下对应提交或 tag（来源待查），故此处不追溯其内容。
 
+## 未发布
+
+**安全加固（Web 接口 / 认证）**
+- **来源防护**：新增 Host 白名单（`localhost` / 回环 / 本机网卡 IP / 主机名，可用 `SERIAL_ALLOWED_HOSTS` 扩展）与 `Origin` 同源校验；Host 非法或 `Origin` 跨站的请求（含 WebSocket 握手）一律 403/1008 拒绝，防 DNS rebinding 与浏览器跨站请求直达本机接口；Host 白名单结果缓存 30s（环境变量变化立即失效）
+- **移除通配 CORS**：不再下发 `Access-Control-Allow-Origin: *`，OPTIONS 仅返回 204
+- **登录加固**：密码与 token 比较改为 SHA-256 摘要 + `timingSafeEqual` 恒时比较；`/api/login` 按 IP 限速（60 秒内失败 5 次锁 60 秒，返回 429 + `Retry-After`）；支持 `SERIAL_TRUST_PROXY` 启用后按 `X-Forwarded-For` 第一项隔离限速
+- **会话 Cookie**：登录成功写 `HttpOnly; SameSite=Strict` 会话 Cookie，登录页不再把 `?session=` 放进 URL；旧 `?session=` 兼容保留（页面顺手写入 Cookie）；`SERIAL_WEB_MAX_SESSIONS`（默认 256）限制会话总数，超限淘汰最老会话，过期会话签发时清理
+- **令牌去 URL**：`?token=` 打开页面会 302 换取 HttpOnly 会话 Cookie 并去掉 URL 里的 token（避免留在历史/Referer/日志），前端 `viewer.js` 不再把 token/session 拼进请求 URL；API 客户端仍兼容 Bearer / `?token=` / `?session=`
+- **修复 `SERIAL_WEB_TOKEN` 绕过**：未设密码时远程不带 token 也会被放行的问题已修复；同时配置密码与 token 时满足其一即可
+- 启动时若未设置密码/令牌会打印醒目警告
+
+**串口收发性能与可靠性**
+- **串口数据聚合推送**：SSE/WS 推送改为 16ms 窗口内合并小包（累积 4KB 立即 flush），状态/控制事件前先 flush 保证顺序
+- **`serial_send` 去轮询**：改为数据到达事件驱动（`line/marker/regex/length` 立即判定结束；`timeout` 模式按静默窗口重置计时），不再每 50ms 轮询缓冲
+- **RingBuffer 按 UTF-8 字节计数/偏移**：`totalBytes`、容量裁剪、`agentReadOffset` 与 `getSince` 均按字节；每块记录绝对起始偏移，`getSince` 二分定位且仅起始块需要字节切分，字符中间截断不产乱码
+- **慢客户端背压**：单客户端 WS `bufferedAmount` / SSE `writableLength` 超过 4MB 积压时断开该客户端（含历史回放路径），不影响其他客户端
+- 修复 `serial_send` 写入失败回调抛异常逃逸导致 Promise 永不 settle；修复 `splitCompleteUTF8` 连续后续字节 >4 时无限暂存；修复 `/connect` 在无控制端时误返 403、`/request-control` 未注册 clientId 假成功并挂 10s 定时器
+
+**XMODEM 接收方向（设备 → PC，新增）**
+- 新增 `XmodemReceiver` 引擎：周期发握手字符（`crc` 发 `'C'` / `checksum` 发 NAK），块长按帧头 SOH/STX 自动识别 128/1024；校验错误或超时回 NAK 重传、重复块去重、块号 255→0 回绕、块号不连续发 CAN 中止；收到 EOT 回 ACK 结束，`trimPad`（默认开）去掉末尾连续补位字节（默认 0x1A）；支持取消、`handshakeMs=0` 一直等、`maxRetries=0` 不限重试
+- 新增 `POST /xmodem-receive`（仅控制端；成功返回原始字节下载与 `X-Xmodem-*` 元数据头，失败 502 JSON）；`/xmodem-cancel` 发送/接收通用
+- 新增 MCP 工具 `serial_xmodem_receive`（接收并保存到本地 `path`）
+- Web 侧栏新增 XMODEM 接收子组（校验方式 + 独立的「一直等」+「XMODEM 接收…」按钮，进度/下载/取消/按角色置灰）
+- 修复 XmodemSender/Receiver 构造时显式 `undefined` 覆盖默认参数的问题（`timeoutMs` 等）
+
+**前端交互与视觉**
+- 侧栏「发送文件」卡片重组为「文件传输」：直接发送 / XMODEM 发送 / XMODEM 接收三个子组，接收使用自己的「一直等」选项；长说明收进可折叠区，侧栏更紧凑
+- 传输期间所有发起/参数控件统一置灰（修复传输中 SSE 状态刷新把按钮重新点亮的问题）；取消按钮文案随方向显示「取消发送 / 取消接收 / 取消传输」；接收进度改为不确定进度条；失败时进度百分比显示「失败」
+- 修复端口下拉提示文案（明确未运行的端口只切换、需点「连接」才打开）
+- 视觉升级：顶栏品牌徽标与字号分段按钮、侧栏分组图标、开关式复选框、自定义下拉箭头、卡片顶部高光与分层阴影、主按钮渐变发光、进度条/弹窗/Toast 精修，四套主题同步扩展变量（护眼/高对比也保持一致质感）
+
+**架构拆分与工程化**
+- **服务端模块化**：`web-server.ts` 拆分为入口（325 行）+ `src/web/`：`http-utils.ts`（错误/请求体/受众/寻址）、`security.ts`（来源防护+认证）、`handlers.ts`（路由处理）、`mcp-http.ts`（`/mcp`）
+- **前端脚本拆分**：`viewer.js` 拆为 `src/viewer/01-*.js` → `07-*.js` 七个分片，`scripts/build-assets.mjs` 在构建时按文件名顺序拼接并内联 CSS/JS 生成自包含 `build/viewer.html`；`viewer-html.ts` 未构建回退也支持拆分源
+- **ESLint**：引入 ESLint 10 扁平配置（`eslint.config.js`，含 typescript-eslint），新增 `npm run lint` 并加入 CI 独立 job；修复 `xmodem.ts`、`viewer` 等已存问题
+- **行尾统一**：`.gitattributes` 改为 `* text=auto eol=lf`，避免 Windows 下 CRLF/LF 混用与 `git add` 换行警告；`ENVIRONMENT.md` 同步该约定及 Node ≥ 20、构建脚本/Lint 规范
+- **测试**：新增安全加固、RingBuffer/回归、聚合与事件驱动、MCP 工具层、MCP HTTP 协议级、XMODEM 接收引擎/HTTP/MCP 等测试；单元测试 50 → 94 个
+
 ## 2.6.2
 
 **日志：重复拒绝限流（治"刷屏"）**

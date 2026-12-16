@@ -37,16 +37,18 @@
 
 | 要求 | 配置 |
 |------|------|
-| **行尾** | `* text=auto` — Git 自动管理行尾转换 |
+| **行尾** | `* text=auto eol=lf` — 仓库内与检出均统一 LF（不再依赖本机 `core.autocrlf`，避免 Windows 下 CRLF/LF 混用与 `git add` 换行警告） |
 | **提交行尾** | **LF (Unix)** — 所有提交到仓库的文件使用 LF |
-| **检出行尾** | 按平台自动转换（Windows → CRLF, Linux → LF） |
+| **检出行尾** | **LF（所有平台）** — 跨平台行为一致 |
 | **可执行权限** | `.sh`、`.ps1`、入口脚本保留 `755` 权限 |
+
+> 若工作区仍有历史 CRLF 文件（旧配置检出），更新 `.gitattributes` 后需重新检出一次工作区（Git 不会主动改写已有文件）。
 
 #### `.gitattributes` 标准配置
 
 ```gitattributes
-# Auto detect text files and normalize to LF
-* text=auto
+# Auto detect text files; normalize to LF in repo and working tree on all platforms
+* text=auto eol=lf
 
 # Shell scripts — 保留 LF + 可执行权限
 *.sh text eol=lf
@@ -70,6 +72,7 @@
 *.yaml text
 *.toml text
 *.ini text
+.editorconfig text
 
 # Documentation
 *.md text
@@ -78,7 +81,6 @@
 # Git files
 .gitignore text
 .gitattributes text
-. editorconfig text
 
 # Binary files — keep as-is
 *.png binary
@@ -114,10 +116,12 @@ trim_trailing_whitespace = false
 {
   "type": "module",       // ESM 优先
   "engines": {
-    "node": ">=18.0.0"    // 最低 Node 18 (LTS)
+    "node": ">=20.0.0"    // 本项目要求 Node.js ≥ 20（@modelcontextprotocol/server v2）
   },
   "scripts": {
-    "build": "tsc",       // 使用 tsc 编译
+    "build": "tsc && node scripts/build-assets.mjs",  // tsc 编译 + 跨平台资源处理脚本
+    "lint": "eslint .",                                  // ESLint（flat config：eslint.config.js）
+    "test": "node --test test/*.test.js",
     "start": "node build/index.js"
   }
 }
@@ -129,9 +133,15 @@ trim_trailing_whitespace = false
 # ❌ 错误 — Windows 专属
 "build": "tsc && copy /Y src\\file.html build\\file.html"
 
-# ✅ 正确 — 跨平台
-"build": "tsc && node -e \"fs.cpSync('src/file.html', 'build/file.html')\""
+# ❌ 不推荐 — 长串 node -e 难以维护/审查
+"build": "tsc && node -e \"...一长串文件操作...\""
+
+# ✅ 正确 — 跨平台，复杂资源处理放独立脚本（如 scripts/build-assets.mjs）
+"build": "tsc && node scripts/build-assets.mjs"
 ```
+
+前端资源如采用“源拆多个文件、构建时拼接内联”的方式（如 `src/viewer.html` + `viewer.css` + `viewer/0N-*.js` → `build/viewer.html`），
+应把拼接顺序固化在构建脚本里，并确保最终产物仍是自包含单页。
 
 ### 2.3 文件操作准则
 
@@ -175,7 +185,7 @@ trim_trailing_whitespace = false
 ## 安装
 
 运行 `npm install` 安装依赖，然后执行 `npm run build` 编译 TypeScript。
-需要 Node.js 18 或更高版本。
+需要 Node.js 20 或更高版本。
 ```
 
 #### ❌ 错误示例
@@ -184,7 +194,7 @@ trim_trailing_whitespace = false
 ## 安装
 
 Run `npm install` to install dependencies, then run `npm run build` to compile TypeScript.
-Need Node.js 18 版本以上。
+Need Node.js 20 版本以上。
 ```
 
 ### 4.2 注释规范
@@ -223,13 +233,14 @@ fix: fix serial_send timeout bug
 ## 5. 项目通用结构
 ---
 
-
-
 ```
 project-root/
-├── src/              # TypeScript 源文件
+├── src/              # TypeScript 源文件（含 web/、viewer/ 等子模块）
+├── scripts/          # 跨平台构建/资源处理脚本（如 build-assets.mjs）
+├── test/             # 单元测试 / UI 检查（node --test、Playwright）
 ├── build/            # 编译输出 (gitignore)
 ├── node_modules/     # 依赖 (gitignore)
+├── eslint.config.js  # ESLint 扁平配置
 ├── .editorconfig     # 编辑器配置
 ├── .gitattributes    # Git 属性配置
 ├── .gitignore        # Git 忽略规则
@@ -238,9 +249,11 @@ project-root/
 └── README.md         # 项目说明
 ```
 
+> 本仓库当前的核心环境变量、认证/安全行为与接口说明以 `README.md` 为准；本文件只约定通用的开发环境标准。
+
 ---
 
-*最后更新: 2026-05-26*
+*最后更新: 2026-12-16*
 
 ## 6. WSL 原生支持
 
@@ -296,6 +309,8 @@ SERIAL_PORT=/dev/ttyUSB0 SERIAL_BAUDRATE=115200 npm start
 
 - [ ] `npm run build` 在 WSL/Ubuntu 上通过
 - [ ] `npm run build` 在 Windows (pwsh) 上通过
+- [ ] `npm run lint` 通过（ESLint，0 error）
+- [ ] `npm test` 通过（Node.js ≥ 20）
 - [ ] 无 `cmd.exe` 专属命令（`copy`、`xcopy`、`dir` 等）
 - [ ] 无 Windows 硬编码路径（`C:\`、`\` 分隔符）
 - [ ] 无 `process.platform` 分支判断（除非绝对必要）
@@ -318,5 +333,5 @@ Cline/Claude  ←→  stdin/stdout  ←→  mcp-serial (Node.js)  ←→  串口
 
 ---
 
-*最后更新: 2026-05-26*
+*最后更新: 2026-12-16*
 
