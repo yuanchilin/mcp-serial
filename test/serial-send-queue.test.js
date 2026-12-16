@@ -9,7 +9,7 @@ test("serial_send：并发命令按顺序隔离响应", async () => {
     write(payload, callback) {
       callback();
       const response = payload.startsWith("first") ? "first:OK" : "second:OK";
-      setTimeout(() => monitor.buffer.append(response), 20);
+      setTimeout(() => monitor.ingest(Buffer.from(response)), 20);
     },
   };
 
@@ -32,7 +32,7 @@ test("serial_send：length 模式按 UTF-8 字节数结束", async () => {
     isOpen: true,
     write(payload, callback) {
       callback();
-      setTimeout(() => monitor.buffer.append("😀"), 20);
+      setTimeout(() => monitor.ingest(Buffer.from("😀")), 20);
     },
   };
 

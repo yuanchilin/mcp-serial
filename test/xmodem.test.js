@@ -8,7 +8,7 @@
 // ============================================================================
 import test from "node:test";
 import assert from "node:assert/strict";
-import { XmodemSender, crc16, checksum8, buildBlock, X } from "../build/xmodem.js";
+import { XmodemSender, XmodemReceiver, crc16, checksum8, buildBlock, X } from "../build/xmodem.js";
 
 /** 独立接收端：按 XMODEM 规范解析字节流并回 ACK/NAK；可注入丢包/NAK/首次 EOT 被拒 */
 function makeReceiver(opts = {}) {
@@ -287,4 +287,218 @@ test("gapMs：间隔期间的取消要立刻生效（不能干等满一个间隔
   assert.equal(res.ok, false, "取消后不该继续传");
   assert.match(res.error || "", /取消/);
   assert.ok(dt < 1000, `取消应立刻生效、不等满 ${GAP}ms 间隔，实际 ${dt} ms`);
+});
+
+// ============================================================================
+//  XMODEM 接收端引擎测试
+// ============================================================================
+
+/** 发送端 ↔ 接收端直连：双向按字节排队，模拟串口字节流 */
+function makeIoPair() {
+  const q = { sender: [], receiver: [] };
+  const waiters = { sender: null, receiver: null };
+  const deliver = (side) => {
+    if (waiters[side]) {
+      const w = waiters[side];
+      waiters[side] = null;
+      w();
+    }
+  };
+  const push = (side, buf) => {
+    for (const b of buf) q[side].push(b);
+    deliver(side);
+  };
+  const makeIo = (side, other) => ({
+    write: async (buf) => { push(other, buf); },
+    read: async (timeoutMs) => {
+      if (q[side].length) return Buffer.from([q[side].shift()]);
+      await new Promise((resolve) => {
+        let done = false;
+        const wake = () => {
+          if (!done) { done = true; clearTimeout(t); resolve(); }
+        };
+        const t = setTimeout(() => {
+          if (!done) { done = true; if (waiters[side] === wake) waiters[side] = null; resolve(); }
+        }, Math.max(1, timeoutMs));
+        waiters[side] = wake;
+      });
+      return q[side].length ? Buffer.from([q[side].shift()]) : Buffer.alloc(0);
+    },
+  });
+  return { senderIo: makeIo("sender", "receiver"), receiverIo: makeIo("receiver", "sender") };
+}
+
+/** 给接收端喂脚本化字节流（按 64 字节分块读，模拟串口分包）；记录接收端发出的控制字节 */
+function scriptedReceiverIo(script, signal) {
+  const writes = [];
+  let offset = 0;
+  const io = {
+    write: async (buf) => { for (const b of buf) writes.push(b); },
+    read: (timeoutMs) => {
+      if (offset < script.length) {
+        const n = Math.min(64, script.length - offset);
+        const chunk = script.subarray(offset, offset + n);
+        offset += n;
+        return Promise.resolve(chunk);
+      }
+      return new Promise((resolve) => {
+        const done = () => { clearTimeout(t); if (signal) signal.removeEventListener("abort", done); resolve(Buffer.alloc(0)); };
+        const t = setTimeout(done, Math.min(Math.max(1, timeoutMs), 20));
+        if (signal) {
+          if (signal.aborted) { clearTimeout(t); resolve(Buffer.alloc(0)); return; }
+          signal.addEventListener("abort", done, { once: true });
+        }
+      });
+    },
+  };
+  return { io, writes };
+}
+
+test("XMODEM 接收：与发送端直连（CRC 128B / 校验和 / 1K）内容逐字节一致", async () => {
+  // ① CRC 128B
+  {
+    const src = bytesOf(300, (i) => (i * 7 + 3) & 0xff);
+    const { senderIo, receiverIo } = makeIoPair();
+    const [sres, rres] = await Promise.all([
+      new XmodemSender(senderIo, { mode: "crc", timeoutMs: 200 }).send(src),
+      new XmodemReceiver(receiverIo, { mode: "crc", timeoutMs: 200, handshakeTimeoutMs: 1000 }).receive(),
+    ]);
+    assert.equal(sres.ok, true, sres.error);
+    assert.equal(rres.ok, true, rres.error);
+    assert.equal(Buffer.compare(rres.data, src), 0, "CRC 接收内容应与源一致（末块补位应被去掉）");
+    assert.equal(rres.crc, true);
+    assert.equal(rres.receivedBytes, src.length);
+  }
+  // ② 8 位校验和
+  {
+    const src = bytesOf(200, (i) => i);
+    const { senderIo, receiverIo } = makeIoPair();
+    const [sres, rres] = await Promise.all([
+      new XmodemSender(senderIo, { mode: "checksum", timeoutMs: 200 }).send(src),
+      new XmodemReceiver(receiverIo, { mode: "checksum", timeoutMs: 200, handshakeTimeoutMs: 1000 }).receive(),
+    ]);
+    assert.equal(sres.ok, true, sres.error);
+    assert.equal(rres.ok, true, rres.error);
+    assert.equal(rres.crc, false);
+    assert.equal(Buffer.compare(rres.data, src), 0, "校验和模式内容应一致");
+  }
+  // ③ 1K（STX 1024 字节块由帧头自动识别）
+  {
+    const src = bytesOf(3000, (i) => (i * 13) & 0xff);
+    const { senderIo, receiverIo } = makeIoPair();
+    const [sres, rres] = await Promise.all([
+      new XmodemSender(senderIo, { mode: "1k", timeoutMs: 200 }).send(src),
+      new XmodemReceiver(receiverIo, { mode: "crc", timeoutMs: 200, handshakeTimeoutMs: 1000 }).receive(),
+    ]);
+    assert.equal(sres.ok, true, sres.error);
+    assert.equal(rres.ok, true, rres.error);
+    assert.equal(rres.blocks, 3, "3000 字节按 1K 分 3 块");
+    assert.equal(Buffer.compare(rres.data, src), 0, "1K 接收内容应一致");
+  }
+});
+
+test("XMODEM 接收：坏块回 NAK 触发重传，最终数据完整", async () => {
+  const src = bytesOf(300, (i) => (i * 5 + 1) & 0xff);
+  const { senderIo, receiverIo } = makeIoPair();
+  let corrupted = false;
+  const origWrite = senderIo.write;
+  senderIo.write = async (buf) => {
+    if (!corrupted && buf.length > 10 && (buf[0] === X.SOH || buf[0] === X.STX)) {
+      corrupted = true;
+      const bad = Buffer.from(buf);
+      bad[bad.length - 1] ^= 0xff; // 破坏 CRC → 接收端应回 NAK
+      return origWrite(bad);
+    }
+    return origWrite(buf);
+  };
+  const [sres, rres] = await Promise.all([
+    new XmodemSender(senderIo, { mode: "crc", timeoutMs: 200 }).send(src),
+    new XmodemReceiver(receiverIo, { mode: "crc", timeoutMs: 200, handshakeTimeoutMs: 1000 }).receive(),
+  ]);
+  assert.equal(sres.ok, true, sres.error);
+  assert.equal(rres.ok, true, rres.error);
+  assert.ok(rres.retries >= 1, "应至少发生一次 NAK 重传");
+  assert.ok(sres.retries >= 1, "发送端应重传过");
+  assert.equal(Buffer.compare(rres.data, src), 0);
+});
+
+test("XMODEM 接收：重复块（ACK 丢失）只写入一次；校验和模式握手发 NAK", async () => {
+  const payload = Buffer.alloc(128, 0x42);
+  const frame = buildBlock(1, payload, false);
+  const script = Buffer.concat([frame, frame, Buffer.from([X.EOT])]);
+  const { io, writes } = scriptedReceiverIo(script);
+  const res = await new XmodemReceiver(io, { mode: "checksum", timeoutMs: 60, handshakeTimeoutMs: 300 }).receive();
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.crc, false);
+  assert.equal(res.blocks, 1, "重复块不应重复计入");
+  assert.equal(Buffer.compare(res.data, payload), 0, "重复块内容只保留一份");
+  assert.equal(writes[0], X.NAK, "校验和模式应发 NAK 握手");
+  assert.ok(writes.filter((b) => b === X.ACK).length >= 3, "两块重复帧与 EOT 都应回 ACK");
+});
+
+test("XMODEM 接收：坏块脚本回 NAK 后重试成功；块号 255→0 回绕正确", async () => {
+  // 坏块 + 好块
+  const payload = Buffer.alloc(128, 0x33);
+  const badFrame = Buffer.from(buildBlock(1, payload, true));
+  badFrame[badFrame.length - 1] ^= 0xff;
+  const goodFrame = buildBlock(1, payload, true);
+  {
+    const { io, writes } = scriptedReceiverIo(Buffer.concat([badFrame, goodFrame, Buffer.from([X.EOT])]));
+    const res = await new XmodemReceiver(io, { mode: "crc", timeoutMs: 60, handshakeTimeoutMs: 300 }).receive();
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.retries, 1);
+    assert.equal(Buffer.compare(res.data, payload), 0);
+    assert.ok(writes.includes(X.NAK), "校验失败应回 NAK");
+  }
+  // 块号 1..255 → 0 → 1 回绕（257 块）
+  {
+    const frames = [];
+    const chunks = [];
+    for (let i = 0; i < 257; i++) {
+      const seq = (i + 1) & 0xff; // 1..255, 0, 1
+      const byte = (i & 0xff) === 0x1a ? 0x20 : (i & 0xff);
+      const chunk = Buffer.alloc(128, byte);
+      chunks.push(chunk);
+      frames.push(buildBlock(seq, chunk, true));
+    }
+    frames.push(Buffer.from([X.EOT]));
+    const { io } = scriptedReceiverIo(Buffer.concat(frames));
+    const res = await new XmodemReceiver(io, { mode: "crc", timeoutMs: 60, handshakeTimeoutMs: 300 }).receive();
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.blocks, 257);
+    assert.equal(Buffer.compare(res.data, Buffer.concat(chunks)), 0, "回绕后数据应完整");
+  }
+});
+
+test("XMODEM 接收：握手超时与取消都能干净退出", async () => {
+  // 握手超时（对端一直不发言）
+  {
+    const io = {
+      write: async () => {},
+      read: (timeoutMs) => new Promise((resolve) => setTimeout(() => resolve(Buffer.alloc(0)), Math.min(timeoutMs, 10))),
+    };
+    const t0 = Date.now();
+    const res = await new XmodemReceiver(io, { mode: "crc", timeoutMs: 20, handshakeTimeoutMs: 80 }).receive();
+    assert.equal(res.ok, false);
+    assert.match(res.error || "", /握手超时/);
+    assert.ok(Date.now() - t0 < 500);
+  }
+  // 取消：卡在等待数据时 abort 要立刻结束
+  {
+    const ac = new AbortController();
+    const io = {
+      write: async () => {},
+      read: () => new Promise((resolve) => {
+        if (ac.signal.aborted) return resolve(Buffer.alloc(0));
+        ac.signal.addEventListener("abort", () => resolve(Buffer.alloc(0)), { once: true });
+      }),
+    };
+    const p = new XmodemReceiver(io, { mode: "crc", timeoutMs: 5000, handshakeTimeoutMs: 5000, signal: ac.signal }).receive();
+    setTimeout(() => ac.abort(), 30);
+    const t0 = Date.now();
+    const res = await p;
+    assert.equal(res.ok, false);
+    assert.match(res.error || "", /取消/);
+    assert.ok(Date.now() - t0 < 500, "取消应立刻生效");
+  }
 });

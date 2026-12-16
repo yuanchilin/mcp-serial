@@ -21,7 +21,8 @@ const LIVE_ONLY = process.argv.includes('--live');
 const ONLY = new Set(((process.argv.find(a => a.startsWith('--only=')) || '').split('=')[1] || '')
   .split(',').map(s => s.trim().toUpperCase()).filter(Boolean));
 const want = (sec) => ONLY.size === 0 || ONLY.has(sec);
-const HTML = readFileSync('src/viewer.html', 'utf8');
+// 源已拆分为 src/viewer.{html,css,js}，构建时组装为自包含的 build/viewer.html（npm run build）
+const HTML = readFileSync('build/viewer.html', 'utf8');
 const results = [];
 const ok = (name, pass, detail) => results.push({ name, pass: pass ? 'PASS' : 'FAIL', detail });
 
