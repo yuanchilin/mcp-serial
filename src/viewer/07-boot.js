@@ -89,7 +89,7 @@ async function boot(){
   setTimeout(fit, 400);
   view.term.focus();
 
-  await rp();
+  try{ await refreshPortOptions({ silent: true }); }catch(_){}
   // 先问清状态再建通道：否则会"占位视图先连一条不带 port 的 WS，认领端口后又重建一条"（白建一条）
   let status = null;
   try{
@@ -118,6 +118,7 @@ async function boot(){
   // 先读"上次停留的操作端口"，再决定要不要兜底 —— 读晚了会被兜底自动接上的那一路盖掉
   const saved = savedActivePort();
   startPolling();                        // 常驻心跳：统计 + 发现别处打开的端口（下拉里打 ● 标记）
+  startPortEvents();                     // 端口列表 SSE：服务端统一监听热插拔，变化时自动推送
   if (status) reconcilePorts(status, saved);
   if (saved && saved !== (view.port || '')){
     if (views.has(saved) && views.get(saved).connected) activate(saved);

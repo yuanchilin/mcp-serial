@@ -38,10 +38,7 @@
     <h2><span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 2v5M15 2v5M7 7h10v4a5 5 0 0 1-10 0V7ZM12 16v6"/></svg></span>串口</h2>
     <div class="field">
       <label for="ps">端口</label>
-      <div class="row">
-        <select id="ps" aria-label="串口端口（选择即切换操作端口）" onchange="psChanged()" title="选择即切换到这一路；已在运行则直接切换显示，未运行只切换操作端口、点「连接」才打开（其他端口继续运行）"></select>
-        <button onclick="rp()" title="重新扫描串口" style="flex:0 0 auto">刷新</button>
-      </div>
+      <select id="ps" aria-label="串口端口（选择即切换操作端口）" onchange="psChanged()" title="选择即切换到这一路；已在运行则直接切换显示，未运行只切换操作端口、点「连接」才打开（其他端口继续运行）"></select>
     </div>
     <div class="field">
       <label for="bs">波特率</label>

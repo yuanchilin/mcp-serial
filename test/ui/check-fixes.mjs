@@ -276,6 +276,49 @@ try {
   const p2 = await privList();
   ok('⑥ 取消后恢复对远程可见', p2.includes('COM-UNOPENED') === false, JSON.stringify(p2));
 
+  // ---------- ⑦ 拔掉（异常断开）：已连接的串口必须从下拉和运行集合里消失 ----------
+  await pick(C, 'COM-ECHO');
+  await wait(1800);
+  const beforeUnplug = await C.evaluate(() => ({
+    connected: !!(cur && cur.connected),
+    options: [...document.getElementById('ps').options].map(o => o.value),
+    badge: document.getElementById('badgeText').textContent,
+  }));
+  const unplug = await fetch(`http://127.0.0.1:${PORT + 1}/board/unplug?port=COM-ECHO`, { method: 'POST' });
+  await wait(1600);
+  const afterUnplug = await C.evaluate(() => ({
+    connected: !!(cur && cur.connected),
+    value: document.getElementById('ps').value,
+    options: [...document.getElementById('ps').options].map(o => o.value),
+    openCache: [...openSetCache],
+    badge: document.getElementById('badgeText').textContent,
+    cb: document.getElementById('cb').textContent,
+  }));
+  const srvU = await (await fetch(`${base}/status`)).json();
+  ok('⑦ 拔线后：该端口从下拉中消失、运行集合清空、界面回到未连接',
+    beforeUnplug.connected === true && beforeUnplug.options.includes('COM-ECHO')
+    && unplug.ok
+    && afterUnplug.connected === false
+    && !afterUnplug.options.includes('COM-ECHO')
+    && !afterUnplug.openCache.includes('COM-ECHO')
+    && afterUnplug.value === ''
+    && afterUnplug.cb === '连接' && /未连接/.test(afterUnplug.badge)
+    && !srvU.openPorts.includes('COM-ECHO'),
+    JSON.stringify({ before: beforeUnplug, after: afterUnplug, serverOpen: srvU.openPorts }));
+
+  // ---------- ⑧ 热插拔：端口列表 SSE 已订阅；推送结果能自动增删下拉项 ----------
+  const hotplug = await C.evaluate(() => {
+    const es = typeof portListEvents !== 'undefined' ? portListEvents : null;
+    applyPortScan([{ path: 'COM-HOT', manufacturer: 'Test' }]);
+    const added = [...document.getElementById('ps').options].some(o => o.value === 'COM-HOT');
+    applyPortScan([]);
+    const removed = ![...document.getElementById('ps').options].some(o => o.value === 'COM-HOT');
+    return { subscribed: !!es, state: es ? es.readyState : -1, added, removed };
+  });
+  ok('⑧ 热插拔：端口列表 SSE 已订阅，新端口自动出现、拔掉的自动消失',
+    hotplug.subscribed === true && hotplug.added === true && hotplug.removed === true,
+    JSON.stringify(hotplug));
+
   await C.close();
 } finally {
   await browser.close();

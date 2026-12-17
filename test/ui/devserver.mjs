@@ -183,6 +183,7 @@ startWebServer(PORT, registry, false, undefined, undefined, (p) => {
 //   POST /emit?text=xxx[&port=COM-ECHO2]        假板发数据（数据 → WS → 终端/统计）
 //   POST /board/arm?port=&crc=1&nakEvery=N      让板子进入 XMODEM 接收模式（开始发握手）
 //   POST /board/disarm?port=
+//   POST /board/unplug?port=                    模拟 USB 串口被拔掉（异常断开）
 //   GET  /board/state?port=                     取接收结果（块数/NAK 数/字节/ sha256）
 // ---------------------------------------------------------------------------
 const HELPER_PORT = PORT + 1;
@@ -210,6 +211,17 @@ http.createServer((req, res) => {
   }
   if (req.method === 'POST' && url.pathname === '/board/disarm') {
     if (session && session.__board) session.__board.disarm();
+    return json(200, { ok: true, port: which });
+  }
+  if (req.method === 'POST' && url.pathname === '/board/unplug') {
+    if (!session) return json(404, { error: 'no such port' });
+    // 模拟 USB 串口被拔掉：与真实 SerialMonitor 的异常断开（close）处理保持一致
+    session.serialPort = null;
+    session.startedAt = null;
+    session.cancelXfer();
+    session.broadcastStatus();
+    session.endAllSSE?.();
+    session.onClosed?.();
     return json(200, { ok: true, port: which });
   }
   if (req.method === 'GET' && url.pathname === '/board/state') {

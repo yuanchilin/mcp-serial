@@ -122,8 +122,13 @@ export class PortRegistry {
     const key = PortRegistry.key(port);
     let session = this.sessions.get(key);
     if (!session) {
-      session = this.sessionFactory(this.bufferMaxSize);
-      this.sessions.set(key, session);
+      const created = this.sessionFactory(this.bufferMaxSize);
+      // 异常断开（拔线等）后会话变成非活动：从注册表移除，避免留下"未打开却仍占位"的残留条目
+      created.onClosed = () => {
+        if (this.sessions.get(key) === created && !created.isActive()) this.sessions.delete(key);
+      };
+      this.sessions.set(key, created);
+      session = created;
     }
     if (!session.isActive()) {
       try {

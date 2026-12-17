@@ -77,6 +77,8 @@ export class SerialMonitor {
   private xferSink: ((b: Buffer) => void) | null = null;
   /** 正在进行的 XMODEM 传输（用于并发保护与取消） */
   private xferAbort: AbortController | null = null;
+  /** 串口关闭（含异常断开/拔线）后的回调：注册表借此清掉失效会话 */
+  onClosed?: () => void;
 
   /** 等待新数据到达的监听器（serial_send 事件驱动判定响应结束，不再轮询） */
   private dataWaiters = new Set<() => void>();
@@ -221,12 +223,19 @@ export class SerialMonitor {
         this.broadcastSSE(`\n[错误] ${err.message}\n`);
       });
 
-      sp.on("close", () => {
-        console.error("[SerialMonitor] 串口已关闭");
-        this.broadcastSSE("\n[串口已关闭]\n");
+      sp.on("close", (err?: Error) => {
+        // stop()/dispose() 会先把 serialPort 清空；这里仍指向 sp 说明是异常断开（例如拔掉 USB 串口线）
+        const unexpected = this.serialPort === sp;
+        console.error(unexpected
+          ? `[SerialMonitor] 串口已断开: ${err?.message || "设备已移除"}`
+          : "[SerialMonitor] 串口已关闭");
+        this.broadcastSSE(unexpected ? "\n[串口已断开，设备已移除]\n" : "\n[串口已关闭]\n");
         this.serialPort = null;
         this.startedAt = null;
+        if (unexpected) this.cancelXfer();
         this.broadcastStatus();
+        this.endAllSSE();          // 通知已发出：结束 SSE 流，浏览器 EventSource 重连时会收到 204 并安静停止
+        this.onClosed?.();
       });
 
       sp.open((err) => {
@@ -770,6 +779,14 @@ export class SerialMonitor {
     const payload = JSON.stringify(this.getStatus());
     const eventData = `event: status\ndata: ${payload}\n\n`;
     for (const [id, client] of this.sseClients) this.writeSSE(id, client, eventData);
+  }
+
+  /** 结束该会话全部 SSE 长连接（端口关闭/被拔掉时用；/events 对重连的 EventSource 回 204 让其安静停止） */
+  private endAllSSE(): void {
+    for (const [id, client] of [...this.sseClients.entries()]) {
+      this.sseClients.delete(id);
+      try { client.res?.end(); } catch { /* 连接已失效 */ }
+    }
   }
 
   /** 广播一条自定义 SSE 事件（例如 XMODEM 的 xfer 进度） */

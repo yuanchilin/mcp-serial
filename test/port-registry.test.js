@@ -187,3 +187,21 @@ test("关闭一路不影响另一路（隔离性）", async () => {
   assert.equal(stillB.session.buffer.getAll(), "keep-alive-B");
   assert.deepEqual(registry.openPortNames(), ["COM5"]);
 });
+
+test("异常断开（拔线）：会话变为非活动后立刻从注册表移除，不留残留条目", async () => {
+  const registry = makeRegistry();
+  const session = await registry.open("COM3", 115200);
+  assert.deepEqual(registry.openPortNames(), ["COM3"]);
+
+  // 模拟 USB 串口被拔掉：底层 close 事件把会话置为未活动，然后触发 onClosed
+  session._active = false;
+  session.onClosed();
+  assert.equal(registry.get("COM3"), undefined, "异常断开后不应还能取到会话");
+  assert.deepEqual(registry.openPortNames(), [], "异常断开后不应再出现在已打开端口里");
+  assert.equal(registry.activeCount(), 0);
+
+  // 重新插上再打开：应创建全新会话，而不是复用已失效的旧会话
+  const again = await registry.open("COM3", 115200);
+  assert.notEqual(again, session, "重新打开应创建新会话");
+  assert.deepEqual(registry.openPortNames(), ["COM3"]);
+});

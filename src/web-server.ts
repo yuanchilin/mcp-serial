@@ -3,6 +3,7 @@ import * as os from "os";
 import { exec } from "child_process";
 import { WebSocketServer } from "ws";
 import type { PortRegistry } from "./port-registry.js";
+import { PortWatcher } from "./port-watcher.js";
 import { getViewerHTML } from "./viewer-html.js";
 import { createThrottledLogger, rejectLogWindowMs } from "./log-throttle.js";
 import { audienceOf, clientIp, notFoundInvisible } from "./web/http-utils.js";
@@ -100,6 +101,9 @@ export function startWebServer(
 ): http.Server {
   if (password !== undefined) setWebPassword(password); // 启动时手动输入可覆盖
   const loginLimiter = createLoginLimiter(); // 登录失败限速（按服务器实例隔离）
+  // 服务端统一监听串口列表：单一扫描源 + /events/ports SSE 推送（页面不再各自轮询 /ports）
+  const portWatcher = new PortWatcher(registry);
+  portWatcher.start();
   const server = http.createServer((req, res) => {
     // 来源防护：Host 白名单（防 DNS rebinding）+ Origin 同源（防浏览器跨站请求直达本机接口）
     // 说明：不再下发 CORS 通配头——本页面与接口同源，不需要跨域；非浏览器客户端不受影响。
@@ -151,7 +155,7 @@ export function startWebServer(
         return;
       }
       if (req.method === "POST") {
-        handleSetPrivacy(req, res, registry);
+        handleSetPrivacy(req, res, registry, portWatcher);
         return;
       }
     }
@@ -164,7 +168,7 @@ export function startWebServer(
 
     // POST /connect — Web 终端连接串口
     if (req.method === "POST" && url.pathname === "/connect") {
-      handleConnect(req, res, registry, audience);
+      handleConnect(req, res, registry, audience, portWatcher);
       return;
     }
 
@@ -194,7 +198,7 @@ export function startWebServer(
 
     // POST /disconnect — Web 终端断开串口（必须指定 port；全关必须显式 all:true）
     if (req.method === "POST" && url.pathname === "/disconnect") {
-      handleDisconnect(req, res, registry, audience);
+      handleDisconnect(req, res, registry, audience, portWatcher);
       return;
     }
 
@@ -213,6 +217,17 @@ export function startWebServer(
     // POST /force-control — 强制接管控制权
     if (req.method === "POST" && url.pathname === "/force-control") {
       handleForceControl(req, res, registry, audience);
+      return;
+    }
+
+    // GET /events/ports — 全局端口列表 SSE（服务端统一扫描，列表变化时推送）
+    if (url.pathname === "/events/ports") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "仅支持 GET" }));
+        return;
+      }
+      portWatcher.subscribe(req, res, audience).catch(() => { try { res.end(); } catch { /* ignore */ } });
       return;
     }
 
@@ -250,7 +265,7 @@ export function startWebServer(
 
     // GET /ports — 列出可用串口（标注哪些已被本服务打开；远程看不到私有端口）
     if (url.pathname === "/ports") {
-      handleGetPorts(req, res, registry, audience);
+      handleGetPorts(req, res, registry, audience, portWatcher);
       return;
     }
 
@@ -367,6 +382,7 @@ export function startWebServer(
     }
   });
 
+  server.on("close", () => portWatcher.stop());
   tryListen();
 
   return server;

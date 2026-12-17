@@ -6,8 +6,9 @@ function renderStatus(view, s){
   if (typeof s.private === 'boolean') view.privacyPrivate = s.private;
   // 端口标签/侧栏/统计只反映【当前活动端口】；非活动视图仅保存状态（P2.2 的标签栏要用）
   if (view !== cur) return;
-  if (s.port){
-    // 端口下拉里没有该端口时补一项（例如启动时自动连接的端口不在当前列表）
+  if (s.connected && s.port){
+    // 端口下拉里没有该端口时补一项（例如启动时自动连接的端口不在当前列表）；
+    // 断开态不补：已拔掉的端口不应因为一条状态推送又被塞回下拉
     if (![...$('ps').options].some(o => o.value === s.port)){
       const o = document.createElement('option'); o.value = s.port; o.textContent = s.port;
       $('ps').appendChild(o);
@@ -154,6 +155,7 @@ async function refreshStatus(){
 // 选已打开的端口 = 只切显示（不重连、不断开别的端口）；选没打开的 = 打开它并切过去。
 let lastAudience = null;        // 最近一次明确知道的访问来源（local / remote）
 let openSetCache = new Set();   // 服务端当前在跑的端口（轮询刷新，供下拉标记/判断用）
+let scanPorts = new Map();      // 最近一次 /ports 扫描结果：path -> 显示标签（热插拔自动增删用）
 const openPortCount = () => new Set([...views.values()].map(v => v.port).filter(Boolean)).size;
 
 /** 下拉里补一个端口项（记住基名，"运行中"前缀是叠加上去的） */
@@ -216,12 +218,99 @@ function attachExistingPort(port){
 function reconcilePorts(s, savedOverride){
   if (!s) return;
   const open = Array.isArray(s.openPorts) ? s.openPorts : [];
+  const prev = openSetCache;
   openSetCache = new Set(open);
+  // 有端口从"运行中"消失（典型：USB 串口被拔掉、别处关闭）：静默重扫一次，别让已拔掉的端口留在下拉里
+  const lost = [...prev].some(p => !openSetCache.has(p));
   for (const p of open) ensurePortOption(p);
   syncPortOptions(open);
+  if (lost) refreshPortOptions({ silent: true }).catch(() => {});
   // 兜底"打开即见"只在【用户从没选过端口】时生效：
   // 一旦有上次停留的端口（哪怕它没在跑），就以用户的选择为准，绝不改选到别路。
   const saved = savedOverride !== undefined ? savedOverride : savedActivePort();
   if ((!cur || !cur.port) && !saved && open.length === 1) attachExistingPort(open[0]);
+}
+
+/** 重新扫描系统串口并重建下拉：以服务端扫描结果 + /status 的 openPorts 为准，不把已拔掉的旧选项硬塞回来 */
+async function refreshPortOptions(opts){
+  const silent = !!(opts && opts.silent);
+  const keep = $('ps').value;
+  const r = await fetch(tk(B + '/ports'));
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const list = await r.json();
+  // 扫描不到但仍在跑的端口（例如测试假串口）靠 openPorts 保留，以服务端事实为准
+  try{
+    const sr = await fetch(tk(B + '/status'));
+    if (sr.ok){
+      const st = await sr.json();
+      if (Array.isArray(st.openPorts)) openSetCache = new Set(st.openPorts);
+    }
+  }catch(_){}
+  const sel = $('ps');
+  sel.innerHTML = '<option value="">-- 端口 --</option>';
+  scanPorts = new Map();
+  const seen = new Set();
+  const add = (value, base) => {
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    const o = document.createElement('option');
+    o.value = value;
+    o.dataset.base = base || value;
+    o.textContent = o.dataset.base;
+    sel.appendChild(o);
+  };
+  for (const p of list){
+    const base = p.path + (p.manufacturer ? ' - ' + p.manufacturer : '');
+    scanPorts.set(p.path, base);
+    add(p.path, base);
+  }
+  for (const p of openSetCache) add(p, p);
+  syncPortOptions([...openSetCache]);
+  // 只有仍然存在的端口才保留选择；已拔掉的端口不再强行留在下拉里
+  sel.value = seen.has(keep) ? keep : '';
+  if (!silent) toast('串口列表已刷新（' + list.length + ' 个）', 'info', 1600);
+  return list;
+}
+
+/** 把一次 /ports 扫描结果合并进下拉：新插上的自动出现、拔掉的自动消失（不弹提示、不动当前选择） */
+function applyPortScan(list){
+  const sel = $('ps');
+  const next = new Map();
+  for (const p of list) next.set(p.path, p.path + (p.manufacturer ? ' - ' + p.manufacturer : ''));
+  for (const [path, base] of next){
+    scanPorts.set(path, base);
+    let o = [...sel.options].find(x => x.value === path);
+    if (!o){
+      o = document.createElement('option');
+      o.value = path;
+      sel.appendChild(o);
+    }
+    if (o.dataset.base !== base) o.dataset.base = base;
+  }
+  for (const path of [...scanPorts.keys()]){
+    if (next.has(path)) continue;
+    scanPorts.delete(path);
+    if (openSetCache.has(path)) continue;      // 还在跑（例如测试假串口）就留着
+    const o = [...sel.options].find(x => x.value === path);
+    if (o) o.remove();
+  }
+  syncPortOptions([...openSetCache]);
+  if (!sel.value && cur && !cur.connected) updateConnectButton();
+}
+
+// 端口列表 SSE：服务端统一扫描（/dev 事件 + 定时兜底），只在列表变化时推送；页面不再轮询 /ports
+let portListEvents = null;
+function startPortEvents(){
+  if (portListEvents) return;
+  const es = new EventSource(tk(B + '/events/ports'));
+  portListEvents = es;
+  es.addEventListener('ports', e => {
+    try{
+      const list = JSON.parse(e.data);
+      applyPortScan(Array.isArray(list) ? list : []);
+    }catch(_){}
+  });
+  // 断开由浏览器 EventSource 原生重连（服务端重连后会立即补发完整列表），不手动 close/重建
+  es.onerror = () => {};
 }
 

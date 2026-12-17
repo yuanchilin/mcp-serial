@@ -17,7 +17,7 @@ function makeView(port){
   term.open(el);
   const view = {
     port, el, term,
-    ws: null, evtSrc: null, log: '', wsRetry: null, status: null,
+    ws: null, evtSrc: null, evtSrcPort: null, log: '', wsRetry: null, status: null,
     isController: false, connected: false, lastSendWarn: 0,
     privacyAudience: null, privacyPrivate: false, privacyLoaded: null,
     /** 当前 WS 是为哪个端口建的（端口没变就不必重建，避免多余连接） */
@@ -60,11 +60,12 @@ function syncSidebarFor(view){
   // 切换端口时进度块不该跟着串台（正在传输时保留）
   if (!sending) $('fileProg').hidden = true;
   const p = view.port || (view.status && view.status.port) || '';
-  if (p && ![...$('ps').options].some(o => o.value === p)){
-    const o = document.createElement('option'); o.value = p; o.textContent = p;
-    $('ps').appendChild(o);
+  if (p){
+    // 只同步仍在下拉里的端口（或正在跑的）；已拔掉且扫描不到的端口不再重新塞回来
+    const has = [...$('ps').options].some(o => o.value === p);
+    if (!has && isRunning(p)) ensurePortOption(p);
+    if (has || isRunning(p)) $('ps').value = p;
   }
-  if (p) $('ps').value = p;
   resetUserPicks();                                   // 换标签 = 换目标端口，旧的手选作废
   if (view.status) renderStatus(view, view.status);    // 用缓存状态立即重画，不等下一次轮询
   else {

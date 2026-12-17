@@ -1,16 +1,35 @@
 // ============================ SSE 事件通道（每端口一条） ============================
 function connectSSE(view){
-  if (!view) return;
+  if (!view || !view.port) return;       // 还没有端口：不要用无 port 的 /events 去撞 400 并无限重试
   view.__closed = false;                 // 重新启用（关视图时会被置位，避免关掉后又自我重连）
-  if (view.evtSrc){ view.evtSrc.close(); view.evtSrc = null; }
+  // 同一端口的 SSE 还在连着/重连中：直接复用，绝不 close 重建
+  // （浏览器关闭 EventSource 会在控制台留下 net::ERR_ABORTED）
+  if (view.evtSrc && view.evtSrcPort === view.port && view.evtSrc.readyState !== 2){
+    if (view === cur) setDot('dotSse', view.evtSrc.readyState === 1 ? 'ok' : 'warn',
+      view.evtSrc.readyState === 1 ? '事件通道（SSE）已连接' : '事件通道（SSE）连接中…');
+    return;
+  }
+  if (view.evtSrc && view.evtSrc.readyState !== 2){
+    try{ view.evtSrc.close(); }catch(_){}
+  }
+  view.evtSrc = null;
   if (view === cur) setDot('dotSse', 'warn', '事件通道（SSE）连接中…');
   const name = navigator.userAgent.slice(0, 30).replace(/\s+/g, ' ');
-  const portQ = view.port ? ('&port=' + encodeURIComponent(view.port)) : '';
-  view.evtSrc = new EventSource(tk(B + '/events?clientId=' + encodeURIComponent(CID) + '&name=' + encodeURIComponent(name) + portQ));
-  view.evtSrc.onopen = () => { if (view === cur) setDot('dotSse', 'ok', '事件通道（SSE）已连接'); };
-  view.evtSrc.addEventListener('status', e => {
+  const portQ = '&port=' + encodeURIComponent(view.port);
+  view.evtSrcPort = view.port;
+  const es = new EventSource(tk(B + '/events?clientId=' + encodeURIComponent(CID) + '&name=' + encodeURIComponent(name) + portQ));
+  view.evtSrc = es;
+  es.onopen = () => { if (view.evtSrc === es && view === cur) setDot('dotSse', 'ok', '事件通道（SSE）已连接'); };
+  es.addEventListener('status', e => {
     try{
       const s = JSON.parse(e.data);
+      const portName = s.port || view.port;
+      if (portName){
+        if (s.connected) openSetCache.add(portName);
+        else openSetCache.delete(portName);
+        if (view === cur) syncPortOptions([...openSetCache]);
+      }
+      const wasConnected = view.connected;
       renderStatus(view, s);
       if (s.connected){
         if (!view.connected){
@@ -28,34 +47,37 @@ function connectSSE(view){
         if (view === cur){
           updateConnectButton();
           setBadge('', '未连接', '串口未打开');
+          setDot('dotSse', '', '事件通道（SSE）待命：串口未连接');
           $('ctrlSec').hidden = true; $('statsSec').hidden = true;
         }
         closeWS(view);
-        stopPolling();
+        // 之前连着、现在被服务端判为断开（拔线等）：静默重扫下拉，已不存在的端口立刻消失；
+        // 轮询保持常驻（不 stopPolling），继续发现其他/新打开的端口
+        if (wasConnected) refreshPortOptions({ silent: true }).catch(() => {});
       }
     }catch(_){}
   });
-  view.evtSrc.addEventListener('control-request', e => {
+  es.addEventListener('control-request', e => {
     try{
       const d = JSON.parse(e.data);
       if (view.isController) showCtrlDialog(d.requesterId, '', d.port || view.port);
     }catch(_){}
   });
-  view.evtSrc.addEventListener('control-response', e => {
+  es.addEventListener('control-response', e => {
     try{
       const d = JSON.parse(e.data);
       if (d.approved) toast(d.autoApproved ? '控制权已自动获得（原控制端超时）' : '控制权申请已通过', 'ok');
       else toast('控制权申请被拒绝', 'err');
     }catch(_){}
   });
-  view.evtSrc.addEventListener('control-taken', e => {
+  es.addEventListener('control-taken', e => {
     try{
       const d = JSON.parse(e.data);
       updateCtrlUI(view, d.newController);
     }catch(_){}
   });
   // XMODEM 传输进度（服务端推给该端口所有客户端；只由"能发送的那一路"显示）
-  view.evtSrc.addEventListener('xfer', e => {
+  es.addEventListener('xfer', e => {
     try{
       const d = JSON.parse(e.data);
       if (view !== cur) return;
@@ -65,10 +87,11 @@ function connectSSE(view){
       renderXferProgress(d);
     }catch(_){}
   });
-  view.evtSrc.onerror = () => {
-    if (view.__closed) return;           // 视图已关闭：不再重连
-    if (view === cur) setDot('dotSse', 'err', '事件通道（SSE）断开，2 秒后重连…');
-    setTimeout(() => connectSSE(view), 2000);
+  es.onerror = () => {
+    if (view.evtSrc !== es || view.__closed) return;
+    // 原生 EventSource 会自己按 retry 重连；端口不在了服务端回 204 让它安静停止。
+    // 不再手动 close/新建（除了会出 net::ERR_ABORTED，还可能与浏览器自带重连打架）
+    if (view.connected && view === cur) setDot('dotSse', 'err', '事件通道（SSE）断开，重连中…');
   };
 }
 
@@ -133,9 +156,6 @@ function connectWS(view, force, opts){
 function startPolling(){
   if (pollTimer) return;          // 常驻心跳：只建一次（断开某一路也不停，否则发现不了新端口）
   pollTimer = setInterval(pollTick, 2000);
-}
-function stopPolling(){
-  if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
 }
 async function pollTick(){
   if (document.hidden) return;
@@ -271,33 +291,6 @@ async function dc(){
   $('ctrlSec').hidden = true; $('statsSec').hidden = true;
   updateSendUI();
   toast('已断开这一路（其他端口不受影响）', 'info', 1800);
-}
-async function rp(){
-  try{
-    const r = await fetch(tk(B + '/ports'));
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const a = await r.json();
-    const keep = $('ps').value;
-    $('ps').innerHTML = '<option value="">-- 端口 --</option>';
-    a.forEach(p => {
-      const o = document.createElement('option');
-      o.value = p.path;
-      o.dataset.base = p.path + (p.manufacturer ? ' - ' + p.manufacturer : '');
-      o.textContent = o.dataset.base;
-      $('ps').appendChild(o);
-    });
-    // 已在跑的端口可能不在这份扫描列表里（例如测试用的假串口）→ 补进来，别让切换器漏项
-    for (const p of openSetCache) ensurePortOption(p);
-    // 当前选中的 / 正在操作的端口也必须还在：否则一次「刷新」就把下拉和实际操作端口搞脱钩
-    if (keep) ensurePortOption(keep);
-    if (cur && cur.port) ensurePortOption(cur.port);
-    syncPortOptions([...openSetCache]);
-    $('ps').value = keep || (cur && cur.port) || '';
-    toast('串口列表已刷新（' + a.length + ' 个）', 'info', 1600);
-  }catch(e){
-    $('ps').innerHTML = '<option value="">获取失败</option>';
-    toast('获取串口列表失败：' + (e && e.message ? e.message : e), 'err', 4000);
-  }
 }
 
 // ============================ 控制权申请 / 接管 ============================

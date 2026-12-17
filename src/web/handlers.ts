@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { SerialPort } from "serialport";
 import type { PortRegistry, Audience } from "../port-registry.js";
+import { annotatePorts, type PortWatcher } from "../port-watcher.js";
 import type { XmodemMode } from "../xmodem.js";
 import type { SendRequestBody, ConnectRequestBody } from "../types.js";
 import {
@@ -81,18 +82,14 @@ export async function handleGetPorts(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   registry: PortRegistry,
-  audience: Audience
+  audience: Audience,
+  watcher?: PortWatcher
 ): Promise<void> {
   try {
-    const ports = await SerialPort.list();
-    const annotated = ports
-      // 远程受众：私有端口连"设备存在"都不暴露
-      .filter((p) => registry.visible(p.path, audience))
-      .map((p) => {
-        const session = registry.get(p.path, audience);
-        const active = !!session && session.isActive();
-        return { ...p, open: active, baudRate: active ? session!.getStatus().baudRate : undefined };
-      });
+    // 统一走服务端 PortWatcher 的扫描缓存；无 watcher 时（直接调用/测试）退回即时枚举
+    const annotated = watcher
+      ? await watcher.getPorts(audience)
+      : annotatePorts(await SerialPort.list(), registry, audience);
     res.writeHead(200, { "Content-Type": "application/json" });
     // 保持"裸数组"结构（旧 UI 直接 forEach）；open/baudRate 是纯增量字段
     res.end(JSON.stringify(annotated));
@@ -321,7 +318,8 @@ export async function handleConnect(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   registry: PortRegistry,
-  audience: Audience
+  audience: Audience,
+  watcher?: PortWatcher
 ): Promise<void> {
   try {
     const body = await parseBody<ConnectRequestBody & { clientId?: string }>(req);
@@ -350,6 +348,7 @@ export async function handleConnect(
     const session = await registry.open(body.port, br);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, ...session.getStatus(), openPorts: registry.openPortNames() }));
+    watcher?.notify();   // open 标注变化：推给端口列表订阅者
   } catch (err) {
     sendError(res, err);
   }
@@ -360,7 +359,8 @@ export async function handleDisconnect(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   registry: PortRegistry,
-  audience: Audience
+  audience: Audience,
+  watcher?: PortWatcher
 ): Promise<void> {
   try {
     const body = await parseBody<{ clientId?: string; port?: string; all?: boolean }>(req);
@@ -386,6 +386,7 @@ export async function handleDisconnect(
     }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, closed, openPorts: registry.openPortNames() }));
+    watcher?.notify();
   } catch (err) {
     sendError(res, err);
   }
@@ -395,7 +396,8 @@ export async function handleDisconnect(
 export async function handleSetPrivacy(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  registry: PortRegistry
+  registry: PortRegistry,
+  watcher?: PortWatcher
 ): Promise<void> {
   try {
     const body = await parseBody<{ port?: string; private?: boolean; clientId?: string }>(req);
@@ -421,6 +423,7 @@ export async function handleSetPrivacy(
     const kicked = wantPrivate && session ? session.disconnectRemoteClients() : 0;
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, port, private: wantPrivate, kicked, privatePorts: registry.listPrivate() }));
+    watcher?.notify();   // 可见性变化：远程订阅者的端口列表要跟着增删
   } catch (err) {
     sendError(res, err);
   }
@@ -665,6 +668,20 @@ export function handleSSE(
   const name = url.searchParams.get("name") || "Anonymous";
   const ip = (req.socket.remoteAddress || "127.0.0.1").replace(/^::ffff:/, "");
 
+  // 浏览器 EventSource 的重连请求：端口已不在（拔掉/关闭/被设为私有）时回 204 ——
+  // 按 SSE 规范 204 会让浏览器安静停止重连（普通 API 请求仍得到 400/404 + 可读错误）
+  if (String(req.headers.accept || "").includes("text/event-stream")) {
+    const wanted = (url.searchParams.get("port") || "").trim();
+    const alive = wanted
+      ? !(audience === "remote" && registry.isPrivate(wanted)) && registry.resolve(wanted, audience).ok
+      : registry.resolve("", audience).ok;
+    if (!alive) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+  }
+
   // 先按端口寻址（失败会回 400/404 并说明候选端口），再建立 SSE 流
   const session = resolveSessionOrFail(registry, url.searchParams.get("port"), res, audience);
   if (!session) return;
@@ -695,7 +712,8 @@ export function handleSSE(
     audience,
     private: registry.isPrivate(session.port),
   });
-  res.write(`event: status\ndata: ${statusPayload}\n\n`);
+  // retry 调短：端口重开时，旧 EventSource 自动重连能较快接上新会话
+  res.write(`retry: 500\nevent: status\ndata: ${statusPayload}\n\n`);
 
   // 已有缓冲区数据同样按需推送（与 WS 一致：默认不给历史，?replay=1 才给）
   const existingData = url.searchParams.get("replay") === "1" ? session.buffer.getAll() : "";

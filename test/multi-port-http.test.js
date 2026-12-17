@@ -322,3 +322,22 @@ test("可见性 HTTP：私有端口对远程完全不可见（404），本机可
     await close();
   }
 });
+
+test("多串口 HTTP：EventSource 重连到已不存在的端口回 204（浏览器安静停止重连），普通 API 仍 400", async () => {
+  const { base, close } = await startTestServer();
+  try {
+    // 浏览器 EventSource 的 Accept 是 text/event-stream：端口不在了回 204（SSE 规范：不再重连）
+    const es = await fetch(`${base}/events?clientId=es-1&port=COM9`, {
+      headers: { Accept: "text/event-stream" },
+    });
+    assert.equal(es.status, 204, "EventSource 重连到不存在端口应 204");
+    await es.body?.cancel();
+
+    // 普通请求保持 400 + 可读错误（不改变 API 语义）
+    const plain = await fetch(`${base}/events?clientId=es-1&port=COM9`);
+    assert.equal(plain.status, 400, "普通请求仍应 400");
+    assert.match(await plain.text(), /COM9/);
+  } finally {
+    await close();
+  }
+});
