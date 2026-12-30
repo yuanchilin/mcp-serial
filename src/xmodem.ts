@@ -69,7 +69,7 @@ export interface XmodemOptions {
    * 为什么需要：部分 ROM bootloader 对"帧的到达时机"敏感 ——
    *   · 收到握手 'C' 的同一瞬间就发第 1 帧：它会 ACK 收下，但内部状态没对，**紧接着第 2 帧被 CAN**；
    *   · 回完 ACK 后有一小段"收不了数"的窗口（写 SRAM/Flash、重挂 RX），紧接着发下一帧会被当垃圾。
-   * 给它一个固定间隔就稳了。实测（ALPS FPGA ROM @115200，116 KB / 912 块）：
+   * 给它一个固定间隔就稳了。实测（部分 FPGA ROM 平台 @115200，116 KB / 912 块）：
    * gapMs=0 时第 1 块 ACK 成功、第 2 帧必被 CAN；加间隔后全程 0 重传。
    *
    * 对端在等数据期间会一直发握手字符（'C'/NAK），所以"第 1 帧前也等一下"不会错过握手窗口。
@@ -152,7 +152,7 @@ export class XmodemSender {
 
   /**
    * 写一帧（数据块或 EOT）：先等 gapMs 再写 —— 见 XmodemOptions.gapMs。
-   * **第 1 帧也要等**（不是"紧跟握手 'C' 就发"）：实测 ALPS FPGA ROM 上，第 1 帧紧跟 'C' 时
+   * **第 1 帧也要等**（不是"紧跟握手 'C' 就发"）：实测部分 FPGA ROM 平台上，第 1 帧紧跟 'C' 时
    * 会"ACK 收下但状态不对"，紧接着第 2 帧就被 CAN；让它等一次就正常。
    * 重传同一帧同样先等（无害，且能救回被 NAK 的情况）。
    */
@@ -187,7 +187,7 @@ export class XmodemSender {
    *   · 握手阶段要（`'C'` = 对端发起 CRC 模式）→ true
    *   · 等块 ACK / EOT ACK 时**不能要** —— 接收端在等下一块时会周期性 ping `'C'`，
    *     把它当应答会让发送端误判"没收到 ACK"→ 重传同一块 → 对端收到重复块号 → CAN。
-   *     （实测 ALPS FPGA ROM：把 'C' 当应答时表现为"第 1 块成功、重传 1 次、随后 CAN"。）
+   *     （实测部分 FPGA ROM 平台：把 'C' 当应答时表现为"第 1 块成功、重传 1 次、随后 CAN"。）
    */
   private async waitControl(timeoutMs: number, acceptCrc = true): Promise<number | null> {
     const forever = !(timeoutMs > 0);
