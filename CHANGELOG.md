@@ -44,6 +44,10 @@
 - **行尾统一**：`.gitattributes` 改为 `* text=auto eol=lf`，避免 Windows 下 CRLF/LF 混用与 `git add` 换行警告；`ENVIRONMENT.md` 同步该约定及 Node ≥ 20、构建脚本/Lint 规范
 - **测试**：新增安全加固、RingBuffer/回归、聚合与事件驱动、MCP 工具层、MCP HTTP 协议级、XMODEM 接收引擎/HTTP/MCP 等测试；单元测试 50 → 94 个
 
+## 2.6.3
+
+- 文档与工具参数描述脱敏：将 XMODEM `gapMs` 说明中的具体芯片平台名称改为通用表述，行为与功能不变
+
 ## 2.6.2
 
 **日志：重复拒绝限流（治"刷屏"）**
